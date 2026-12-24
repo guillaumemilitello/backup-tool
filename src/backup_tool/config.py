@@ -128,7 +128,11 @@ def _expand_path_str(raw: str, field_name: str) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise ConfigError(f"{field_name}: must be a non-empty string")
     expanded = os.path.expandvars(os.path.expanduser(raw.strip()))
-    # os.path.expandvars leaves unknown %VAR% tokens unchanged on both Windows and POSIX.
+    # posixpath.expandvars does not expand %VAR%; expand explicitly from os.environ.
+    expanded = _UNEXPANDED_WIN_VAR.sub(
+        lambda m: os.environ.get(m.group(1), m.group(0)), expanded
+    )
+    # Any remaining %VAR% token is an unset environment variable.
     match = _UNEXPANDED_WIN_VAR.search(expanded)
     if match:
         raise ConfigError(

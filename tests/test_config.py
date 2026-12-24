@@ -38,6 +38,15 @@ ignore = ["!keep.log", "cache/"]
     )
     cfg = load_config(cfg_path)
     assert cfg.defaults.destination_root == dest.resolve()
+
+    # Verify %VAR% expansion also works when os.path.expandvars is posixpath.expandvars (Linux)
+    import posixpath
+    from unittest.mock import patch
+    from backup_tool import config as cfg_mod
+
+    with patch.object(cfg_mod.os.path, "expandvars", side_effect=posixpath.expandvars):
+        cfg_posix = load_config(cfg_path)
+        assert cfg_posix.defaults.destination_root == dest.resolve()
     assert cfg.defaults.staging_dir == Path(tempfile.gettempdir()) / "backup_tool"
     assert cfg.state_file == tmp_path / ".backup_state.json"
     assert cfg.lock_file == tmp_path / ".backup_tool.lock"

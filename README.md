@@ -1,6 +1,6 @@
 # backup-tool
 
-![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
+![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)
 ![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-none%20(stdlib)-brightgreen)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20OneDrive%20%26%20Google%20Drive-0078D4)
 
@@ -10,7 +10,7 @@ A simple, script-powered **backup and restore** tool driven by a single TOML con
 
 ## Highlights
 
-- **Zero runtime dependencies** — pure Python 3.11+ standard library (`tomllib`, `zipfile`, `hashlib`, `argparse`, `shutil`).
+- **Zero runtime dependencies** — pure Python 3.13+ standard library (`tomllib`, `zipfile`, `hashlib`, `argparse`, `shutil`).
 - **Simple TOML mapping** — map single or multiple `src` files/folders to structured `dst` folders with `%ENV%` expansion and glob `ignore` rules (no `.gitignore` repo coupling).
 - **Three backup modes** — timestamped `.zip` archives (`zip`), plain folder snapshots (`copy`), or incremental synced folders (`mirror`).
 - **OneDrive-safe atomic writes** — builds `.zip` archives in `%TEMP%\backup_tool` (or custom `staging_dir`), copies cross-drive to `~$<name>.tmp`, and atomically replaces the final file with lock retries.
@@ -49,7 +49,7 @@ When stdout is redirected (e.g. Windows Task Scheduler -> `logs\backup.log`), AN
 
 ## Quickstart
 
-Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/) (or run directly with `python backup.py`).
+Requires **Python 3.13+** and [`uv`](https://docs.astral.sh/uv/) (or run directly with `python backup.py`).
 
 ```powershell
 # 1. Clone the repository

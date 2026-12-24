@@ -145,6 +145,34 @@ def test_console_narrow_terminal_and_non_windows_vt() -> None:
     with patch.object(con_mod.os, "name", "posix"):
         assert con_mod._enable_windows_vt100() is True
 
+    # Exercise Win32 VT100 branches on all platforms (including Linux without ctypes.windll)
+    import ctypes
+    from types import SimpleNamespace
+
+    fake_k32 = SimpleNamespace(
+        GetStdHandle=lambda h: -1,
+        GetConsoleMode=lambda h, m: 0,
+        SetConsoleMode=lambda h, m: 1,
+    )
+    with (
+        patch.object(con_mod.os, "name", "nt"),
+        patch.object(ctypes, "windll", SimpleNamespace(kernel32=fake_k32), create=True),
+    ):
+        assert con_mod._enable_windows_vt100() is False
+        fake_k32.GetStdHandle = lambda h: 10
+        assert con_mod._enable_windows_vt100() is False
+        fake_k32.GetConsoleMode = lambda h, m: 1
+        assert con_mod._enable_windows_vt100() is True
+
+        def set_already_enabled(h, mode_ptr):
+            mode_ptr._obj.value = 0x0004
+            return 1
+
+        fake_k32.GetConsoleMode = set_already_enabled
+        assert con_mod._enable_windows_vt100() is True
+        fake_k32.GetStdHandle = lambda h: (_ for _ in ()).throw(RuntimeError("err"))
+        assert con_mod._enable_windows_vt100() is False
+
     buf = io.StringIO()
     c = Console(stream=buf, force_tty=True, no_color=False)
     c.use_color = True

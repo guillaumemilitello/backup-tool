@@ -155,15 +155,37 @@ def test_collect_files_missing_source_and_advanced_globs(tmp_path: Path) -> None
     assert r_anch.matches_dir_exactly("a/b") is True
     assert r_anch.matches("a/b/file.txt", is_dir=False) is True
 
-    # Windows reparse tag detection
+    # Windows reparse tag & junction detection (cross-platform safe with create=True)
     from types import SimpleNamespace
 
     fake_junction = SimpleNamespace(st_file_attributes=0x0400, st_reparse_tag=0xA0000003)
     with (
         patch.object(matcher.os, "name", "nt"),
         patch.object(matcher.os.path, "islink", return_value=False),
-        patch.object(matcher.os.path, "isjunction", return_value=False),
+        patch.object(matcher.os.path, "isjunction", return_value=False, create=True),
         patch.object(matcher.os, "lstat", return_value=fake_junction),
+    ):
+        assert is_link_or_junction(ign_file) is True
+
+    with (
+        patch.object(matcher.os, "name", "nt"),
+        patch.object(matcher.os.path, "islink", return_value=False),
+        patch.object(matcher.os.path, "isjunction", return_value=True, create=True),
+    ):
+        assert is_link_or_junction(ign_file) is True
+
+    with (
+        patch.object(matcher.os, "name", "nt"),
+        patch.object(matcher.os.path, "islink", return_value=False),
+        patch.object(matcher.os.path, "isjunction", side_effect=OSError("bad"), create=True),
+    ):
+        assert is_link_or_junction(ign_file) is True
+
+    with (
+        patch.object(matcher.os, "name", "nt"),
+        patch.object(matcher.os.path, "islink", return_value=False),
+        patch.object(matcher.os.path, "isjunction", return_value=False, create=True),
+        patch.object(matcher.os, "lstat", side_effect=OSError("bad")),
     ):
         assert is_link_or_junction(ign_file) is True
 

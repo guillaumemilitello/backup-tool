@@ -81,3 +81,43 @@ def test_is_pid_alive_posix_branch() -> None:
         patch.object(locking.os, "kill", side_effect=OSError()),
     ):
         assert _is_pid_alive(1234) is False
+
+
+def test_is_pid_alive_win32_branches() -> None:
+    import ctypes
+    from types import SimpleNamespace
+    from backup_tool import locking
+
+    fake_k32 = SimpleNamespace(
+        OpenProcess=lambda access, inherit, pid: 0,
+        GetLastError=lambda: 5,
+        GetExitCodeProcess=lambda h, code_ptr: 1,
+        CloseHandle=lambda h: 1,
+    )
+    with (
+        patch.object(locking.os, "name", "nt"),
+        patch.object(ctypes, "windll", SimpleNamespace(kernel32=fake_k32), create=True),
+    ):
+        # Access denied (err == 5) -> alive
+        assert _is_pid_alive(1234) is True
+        fake_k32.GetLastError = lambda: 87
+        assert _is_pid_alive(1234) is False
+
+        # Valid handle with STILL_ACTIVE (259)
+        fake_k32.OpenProcess = lambda access, inherit, pid: 42
+
+        def active_exit(h, code_ptr):
+            code_ptr._obj.value = 259
+            return 1
+
+        fake_k32.GetExitCodeProcess = active_exit
+        assert _is_pid_alive(1234) is True
+
+        # GetExitCodeProcess returns 0 -> fallback True
+        fake_k32.GetExitCodeProcess = lambda h, code_ptr: 0
+        assert _is_pid_alive(1234) is True
+
+        # Exception inside Win32 check -> falls back cleanly
+        fake_k32.OpenProcess = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+        with patch.object(locking.os, "kill", side_effect=OSError()):
+            assert _is_pid_alive(1234) is False
