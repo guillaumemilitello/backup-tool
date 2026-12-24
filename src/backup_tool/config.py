@@ -10,13 +10,15 @@ import tempfile
 import tomllib
 from typing import Any
 
+CURRENT_CONFIG_VERSION = 1
+
 VALID_MODES = ("zip", "copy", "mirror")
 VALID_CHANGE_DETECTION = ("mtime", "hash")
 VALID_ON_LOCKED = ("warn", "fail")
 
 _UNEXPANDED_WIN_VAR = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
-_ALLOWED_TOP_KEYS = {"defaults", "jobs"}
+_ALLOWED_TOP_KEYS = {"config_version", "min_config_version", "defaults", "jobs"}
 _ALLOWED_DEFAULT_KEYS = {
     "destination_root",
     "staging_dir",
@@ -32,6 +34,7 @@ _ALLOWED_DEFAULT_KEYS = {
     "change_detection",
     "on_locked",
     "follow_symlinks",
+    "write_root_config",
     "ignore",
 }
 _ALLOWED_JOB_KEYS = {
@@ -63,11 +66,55 @@ _WIN_RESERVED_NAMES = {
 }
 
 
-def _check_unknown_keys(table: dict[str, Any], allowed: set[str], section: str) -> None:
+def _partition_unknown_keys(
+    table: dict[str, Any],
+    allowed: set[str],
+    section: str,
+    allow_unknown: bool,
+    warnings: list[str],
+) -> dict[str, Any]:
     unknown = sorted(set(table.keys()) - allowed)
-    if unknown:
-        keys = ", ".join(repr(k) for k in unknown)
+    if not unknown:
+        return {}
+    keys = ", ".join(repr(k) for k in unknown)
+    if not allow_unknown:
         raise ConfigError(f"{section}: unknown config key(s): {keys}")
+    warnings.append(
+        f"{section}: ignoring unknown config key(s) from newer schema version: {keys}"
+    )
+    return {k: table[k] for k in unknown}
+
+
+def _validate_config_versions(data: dict[str, Any]) -> tuple[int, int]:
+    config_version = _validate_int(
+        data.get("config_version", CURRENT_CONFIG_VERSION),
+        "config_version",
+        min_value=1,
+    )
+    min_config_version = _validate_int(
+        data.get("min_config_version", 1),
+        "min_config_version",
+        min_value=1,
+    )
+    if min_config_version > config_version:
+        raise ConfigError(
+            f"min_config_version ({min_config_version}) cannot be greater than "
+            f"config_version ({config_version})"
+        )
+    if min_config_version > CURRENT_CONFIG_VERSION:
+        raise ConfigError(
+            f"Config requires backup_tool config version >= {min_config_version} "
+            f"(this version supports up to {CURRENT_CONFIG_VERSION}). "
+            f"Upgrade backup_tool before running this config."
+        )
+    return config_version, min_config_version
+
+
+def _migrate_config(data: dict[str, Any], from_version: int) -> dict[str, Any]:
+    """Migration hook for upgrading older config schemas to CURRENT_CONFIG_VERSION."""
+    # Schema v1 is the initial version; future v1->v2 migrations plug in here.
+    _ = from_version
+    return data
 
 
 class ConfigError(ValueError):
@@ -89,7 +136,9 @@ class DefaultsConfig:
     change_detection: str = "mtime"
     on_locked: str = "warn"
     follow_symlinks: bool = False
+    write_root_config: bool = True
     ignore: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -112,6 +161,7 @@ class JobConfig:
     ignore: list[str]
     enabled: bool = True
     destination_root: Path | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -121,6 +171,10 @@ class BackupConfig:
     jobs: list[JobConfig]
     state_file: Path
     lock_file: Path
+    config_version: int = CURRENT_CONFIG_VERSION
+    min_config_version: int = 1
+    warnings: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 def _expand_path_str(raw: str, field_name: str) -> str:
@@ -197,10 +251,15 @@ def _validate_bool(value: Any, field_name: str) -> bool:
     return value
 
 
-def _validate_choice(value: Any, field_name: str, choices: tuple[str, ...]) -> str:
+def _validate_choice(
+    value: Any, field_name: str, choices: tuple[str, ...], version_hint: str = ""
+) -> str:
     if not isinstance(value, str) or value not in choices:
         allowed = ", ".join(repr(c) for c in choices)
-        raise ConfigError(f"{field_name}: must be one of {allowed} (got {value!r})")
+        msg = f"{field_name}: must be one of {allowed} (got {value!r})"
+        if version_hint:
+            msg += f" — {version_hint}"
+        raise ConfigError(msg)
     return value
 
 
@@ -278,11 +337,32 @@ def load_config(config_path: Path | str, state_file_override: Path | None = None
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"Invalid TOML in '{path}': {exc}") from exc
 
-    _check_unknown_keys(data, _ALLOWED_TOP_KEYS, "config")
+    config_version, min_config_version = _validate_config_versions(data)
+    if config_version < CURRENT_CONFIG_VERSION:
+        data = _migrate_config(data, from_version=config_version)
+    allow_unknown = config_version > CURRENT_CONFIG_VERSION
+    warnings: list[str] = []
+    version_hint = ""
+    if allow_unknown:
+        warnings.append(
+            f"Config '{path.name}' targets config_version {config_version} "
+            f"(this backup_tool supports up to {CURRENT_CONFIG_VERSION}); "
+            f"proceeding in forward-compatible mode."
+        )
+        version_hint = (
+            f"this config targets config_version {config_version}, "
+            f"upgrade backup_tool (supports up to {CURRENT_CONFIG_VERSION})"
+        )
+
+    top_extra = _partition_unknown_keys(
+        data, _ALLOWED_TOP_KEYS, "config", allow_unknown, warnings
+    )
     raw_defaults = data.get("defaults", {})
     if not isinstance(raw_defaults, dict):
         raise ConfigError("[defaults] must be a table")
-    _check_unknown_keys(raw_defaults, _ALLOWED_DEFAULT_KEYS, "[defaults]")
+    defaults_extra = _partition_unknown_keys(
+        raw_defaults, _ALLOWED_DEFAULT_KEYS, "[defaults]", allow_unknown, warnings
+    )
 
     if "destination_root" not in raw_defaults:
         raise ConfigError("[defaults].destination_root is required")
@@ -299,7 +379,9 @@ def load_config(config_path: Path | str, state_file_override: Path | None = None
     defaults = DefaultsConfig(
         destination_root=dest_root,
         staging_dir=staging_dir,
-        mode=_validate_choice(raw_defaults.get("mode", "zip"), "[defaults].mode", VALID_MODES),
+        mode=_validate_choice(
+            raw_defaults.get("mode", "zip"), "[defaults].mode", VALID_MODES, version_hint
+        ),
         timestamp=_validate_bool(raw_defaults.get("timestamp", True), "[defaults].timestamp"),
         timestamp_format=_validate_timestamp_format(
             raw_defaults.get("timestamp_format", "%Y-%m-%d_%H-%M-%S"),
@@ -323,16 +405,22 @@ def load_config(config_path: Path | str, state_file_override: Path | None = None
             raw_defaults.get("change_detection", "mtime"),
             "[defaults].change_detection",
             VALID_CHANGE_DETECTION,
+            version_hint,
         ),
         on_locked=_validate_choice(
             raw_defaults.get("on_locked", "warn"),
             "[defaults].on_locked",
             VALID_ON_LOCKED,
+            version_hint,
         ),
         follow_symlinks=_validate_bool(
             raw_defaults.get("follow_symlinks", False), "[defaults].follow_symlinks"
         ),
+        write_root_config=_validate_bool(
+            raw_defaults.get("write_root_config", True), "[defaults].write_root_config"
+        ),
         ignore=_validate_str_list(raw_defaults.get("ignore", []), "[defaults].ignore"),
+        extra=defaults_extra,
     )
 
     raw_jobs = data.get("jobs", [])
@@ -345,7 +433,9 @@ def load_config(config_path: Path | str, state_file_override: Path | None = None
     for idx, raw_job in enumerate(raw_jobs, start=1):
         if not isinstance(raw_job, dict):
             raise ConfigError(f"jobs[{idx}] must be a table")
-        _check_unknown_keys(raw_job, _ALLOWED_JOB_KEYS, f"jobs[{idx}]")
+        job_extra = _partition_unknown_keys(
+            raw_job, _ALLOWED_JOB_KEYS, f"jobs[{idx}]", allow_unknown, warnings
+        )
         name = _validate_job_name(raw_job.get("name"))
         name_key = name.lower() if os.name == "nt" else name
         if name_key in seen_names:
@@ -377,7 +467,9 @@ def load_config(config_path: Path | str, state_file_override: Path | None = None
             job_staging = _normalize_path(raw_job["staging_dir"], f"job '{name}'.staging_dir")
             _check_drive_exists(job_staging, f"job '{name}'.staging_dir")
 
-        mode = _validate_choice(raw_job.get("mode", defaults.mode), f"job '{name}'.mode", VALID_MODES)
+        mode = _validate_choice(
+            raw_job.get("mode", defaults.mode), f"job '{name}'.mode", VALID_MODES, version_hint
+        )
         if mode == "mirror" and _same_path(dst, dest_root):
             raise ConfigError(
                 f"job '{name}': mirror dst cannot be equal to destination_root '{dest_root}'"
@@ -420,11 +512,13 @@ def load_config(config_path: Path | str, state_file_override: Path | None = None
                 raw_job.get("change_detection", defaults.change_detection),
                 f"job '{name}'.change_detection",
                 VALID_CHANGE_DETECTION,
+                version_hint,
             ),
             on_locked=_validate_choice(
                 raw_job.get("on_locked", defaults.on_locked),
                 f"job '{name}'.on_locked",
                 VALID_ON_LOCKED,
+                version_hint,
             ),
             follow_symlinks=_validate_bool(
                 raw_job.get("follow_symlinks", defaults.follow_symlinks),
@@ -434,6 +528,7 @@ def load_config(config_path: Path | str, state_file_override: Path | None = None
             ignore=job_ignore,
             enabled=_validate_bool(raw_job.get("enabled", True), f"job '{name}'.enabled"),
             destination_root=dest_root,
+            extra=job_extra,
         )
         _validate_no_recursive_paths(job)
         jobs.append(job)
@@ -452,4 +547,158 @@ def load_config(config_path: Path | str, state_file_override: Path | None = None
         jobs=jobs,
         state_file=state_file,
         lock_file=lock_file,
+        config_version=config_version,
+        min_config_version=min_config_version,
+        warnings=warnings,
+        extra=top_extra,
     )
+
+
+def _expand_path_lenient(raw: str) -> str:
+    """Expand env vars where available, preserving unset tokens for restore-time fallback."""
+    expanded = os.path.expandvars(os.path.expanduser(raw.strip()))
+    return _UNEXPANDED_WIN_VAR.sub(
+        lambda m: os.environ.get(m.group(1), m.group(0)), expanded
+    )
+
+
+def _reanchor_dst_for_restore(raw_dst: str, orig_dest_root: str | None, root_dir: Path) -> Path:
+    """Resolve a job dst against a possibly relocated backup root directory."""
+    expanded = _expand_path_lenient(raw_dst)
+    is_abs = Path(expanded).is_absolute() or bool(_WINDOWS_DRIVE_RE.match(expanded))
+    if not is_abs:
+        # Reject traversal escaping root_dir
+        norm_rel = expanded.replace("\\", "/")
+        parts = [p for p in norm_rel.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            raise ConfigError(f"job.dst '{raw_dst}' escapes backup root '{root_dir}'")
+        return Path(os.path.normpath(str(root_dir.joinpath(*parts)))) if parts else root_dir
+
+    if orig_dest_root:
+        orig_norm = os.path.normcase(orig_dest_root.replace("/", "\\").rstrip("\\"))
+        dst_norm = os.path.normcase(expanded.replace("/", "\\"))
+        if dst_norm == orig_norm:
+            return root_dir
+        prefix = orig_norm + "\\"
+        if dst_norm.startswith(prefix):
+            tail = expanded.replace("/", "\\")[len(orig_norm) + 1 :]
+            parts = [p for p in tail.split("\\") if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise ConfigError(f"job.dst '{raw_dst}' escapes backup root '{root_dir}'")
+            return Path(os.path.normpath(str(root_dir.joinpath(*parts)))) if parts else root_dir
+
+    return Path(os.path.normpath(expanded))
+
+
+def load_jobs_from_toml_for_restore(config_path: Path | str, root_dir: Path) -> tuple[list[JobConfig], list[str]]:
+    """Load jobs from a backup-root backup.toml without failing on missing original drives or unset env vars."""
+    path = Path(os.path.abspath(str(config_path)))
+    if not path.is_file():
+        raise ConfigError(f"Config file not found: '{path}'")
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Invalid TOML in '{path}': {exc}") from exc
+
+    config_version, _min_version = _validate_config_versions(data)
+    if config_version < CURRENT_CONFIG_VERSION:
+        data = _migrate_config(data, from_version=config_version)
+    allow_unknown = config_version > CURRENT_CONFIG_VERSION
+    warnings: list[str] = []
+    version_hint = ""
+    if allow_unknown:
+        warnings.append(
+            f"Config '{path.name}' targets config_version {config_version} "
+            f"(this backup_tool supports up to {CURRENT_CONFIG_VERSION}); "
+            f"proceeding in forward-compatible mode."
+        )
+        version_hint = (
+            f"this config targets config_version {config_version}, "
+            f"upgrade backup_tool (supports up to {CURRENT_CONFIG_VERSION})"
+        )
+
+    _partition_unknown_keys(data, _ALLOWED_TOP_KEYS, "config", allow_unknown, warnings)
+    raw_defaults = data.get("defaults", {})
+    if not isinstance(raw_defaults, dict):
+        raise ConfigError("[defaults] must be a table")
+    _partition_unknown_keys(raw_defaults, _ALLOWED_DEFAULT_KEYS, "[defaults]", allow_unknown, warnings)
+
+    orig_dest_raw = raw_defaults.get("destination_root")
+    orig_dest_root = (
+        _expand_path_lenient(orig_dest_raw)
+        if isinstance(orig_dest_raw, str) and orig_dest_raw.strip()
+        else None
+    )
+    default_mode = _validate_choice(
+        raw_defaults.get("mode", "zip"), "[defaults].mode", VALID_MODES, version_hint
+    )
+    default_ts = _validate_bool(raw_defaults.get("timestamp", True), "[defaults].timestamp")
+    default_ts_fmt = _validate_timestamp_format(
+        raw_defaults.get("timestamp_format", "%Y-%m-%d_%H-%M-%S"),
+        "[defaults].timestamp_format",
+    )
+    default_wrap = _validate_bool(raw_defaults.get("wrap_root", True), "[defaults].wrap_root")
+    staging_dir = Path(tempfile.gettempdir()) / "backup_tool"
+    root_resolved = Path(os.path.normpath(os.path.abspath(str(root_dir))))
+
+    raw_jobs = data.get("jobs", [])
+    if not isinstance(raw_jobs, list) or not raw_jobs:
+        raise ConfigError("At least one [[jobs]] entry is required")
+
+    jobs: list[JobConfig] = []
+    seen_names: set[str] = set()
+    for idx, raw_job in enumerate(raw_jobs, start=1):
+        if not isinstance(raw_job, dict):
+            raise ConfigError(f"jobs[{idx}] must be a table")
+        job_extra = _partition_unknown_keys(
+            raw_job, _ALLOWED_JOB_KEYS, f"jobs[{idx}]", allow_unknown, warnings
+        )
+        name = _validate_job_name(raw_job.get("name"))
+        name_key = name.lower() if os.name == "nt" else name
+        if name_key in seen_names:
+            raise ConfigError(f"Duplicate job name: '{name}'")
+        seen_names.add(name_key)
+
+        raw_src = raw_job.get("src")
+        if isinstance(raw_src, str) and raw_src.strip():
+            sources = [Path(_expand_path_lenient(raw_src))]
+        elif isinstance(raw_src, list) and raw_src and all(isinstance(x, str) and x.strip() for x in raw_src):
+            sources = [Path(_expand_path_lenient(x)) for x in raw_src]
+        else:
+            raise ConfigError(f"job '{name}'.src: must be a non-empty string or list of strings")
+
+        raw_dst = raw_job.get("dst")
+        if not isinstance(raw_dst, str) or not raw_dst.strip():
+            raise ConfigError(f"job '{name}'.dst: must be a non-empty string")
+        dst = _reanchor_dst_for_restore(raw_dst, orig_dest_root, root_resolved)
+
+        jobs.append(
+            JobConfig(
+                name=name,
+                sources=sources,
+                dst=dst,
+                mode=_validate_choice(
+                    raw_job.get("mode", default_mode), f"job '{name}'.mode", VALID_MODES, version_hint
+                ),
+                timestamp=_validate_bool(raw_job.get("timestamp", default_ts), f"job '{name}'.timestamp"),
+                timestamp_format=_validate_timestamp_format(
+                    raw_job.get("timestamp_format", default_ts_fmt),
+                    f"job '{name}'.timestamp_format",
+                ),
+                compression_level=6,
+                wrap_root=_validate_bool(raw_job.get("wrap_root", default_wrap), f"job '{name}'.wrap_root"),
+                keep_last=0,
+                max_age_days=0,
+                skip_if_unchanged=True,
+                change_detection="mtime",
+                on_locked="warn",
+                follow_symlinks=False,
+                staging_dir=staging_dir,
+                ignore=[],
+                enabled=_validate_bool(raw_job.get("enabled", True), f"job '{name}'.enabled"),
+                destination_root=root_resolved,
+                extra=job_extra,
+            )
+        )
+    return jobs, warnings

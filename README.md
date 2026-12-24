@@ -106,6 +106,17 @@ uv run backup.py restore documents --include "budget.xlsx" --in-place
 
 # Overwrite an existing file in place
 uv run backup.py restore documents --include "budget.xlsx" --in-place --overwrite
+
+# Standalone restore WITHOUT a local backup.toml (works on relocated drives/new PCs):
+# List jobs recorded in a backup root's backup_manifest.json
+uv run backup.py restore --from E:\Backups --list
+
+# Restore a specific snapshot from a relocated backup root
+uv run backup.py restore documents --from E:\Backups --snapshot 2 --to D:\Restored
+
+# Inspect or restore directly from a job folder, copy/mirror snapshot dir, or single .zip
+uv run backup.py restore --from E:\Backups\personal\documents --list
+uv run backup.py restore --from E:\Backups\personal\documents\documents_2026-12-24_20-00-01.zip --to D:\Restored
 ```
 
 Flags `-c/--config`, `-v/--verbose`, `-q/--quiet`, and `--no-color` work both **before and after** subcommands.
@@ -117,6 +128,8 @@ Flags `-c/--config`, `-v/--verbose`, `-q/--quiet`, and `--no-color` work both **
 See [backup.example.toml](backup.example.toml) for a ready-to-edit template. Unknown keys are rejected with a clear error so typos never fail silently.
 
 ```toml
+config_version = 1
+
 [defaults]
 destination_root = "D:\\Backups"
 staging_dir = "%TEMP%\\backup_tool"    # default temp staging directory
@@ -130,6 +143,7 @@ max_age_days = 30                      # prune snapshots older than N days (0 = 
 skip_if_unchanged = true
 change_detection = "mtime"             # "mtime" (fast) | "hash" (SHA-256)
 on_locked = "warn"                     # "warn" (skip locked, mark PARTIAL) | "fail"
+write_root_config = true               # write backup_manifest.json + backup.toml copy at destination_root
 ignore = [
     "*.tmp",
     "*.log",
@@ -166,6 +180,8 @@ timestamp = false
 
 | Key | Scope | Default | Description |
 |---|---|---|---|
+| `config_version` | top-level | `1` | Config schema version. Unknown keys are rejected for `<= 1`, and warned/captured in `.extra` for additive newer versions. |
+| `min_config_version` | top-level | `1` | Minimum tool config version required; older tools refuse to run if `min_config_version` exceeds their supported version. |
 | `destination_root` | `[defaults]` | *(required)* | Base destination folder (e.g. `D:\\Backups` or any local/synced folder path). |
 | `staging_dir` | `[defaults]` / job | `%TEMP%\backup_tool` | Where `.zip.tmp` archives are built before finalizing into `dst`. |
 | `state_file` | `[defaults]` | `<config_dir>\.backup_state.json` | Local fingerprint state file (kept next to `backup.toml`). |
@@ -180,6 +196,7 @@ timestamp = false
 | `change_detection` | `[defaults]` / job | `"mtime"` | `"mtime"` (fast size+mtime) or `"hash"` (SHA-256 content). |
 | `on_locked` | `[defaults]` / job | `"warn"` | `"warn"` (skip locked file, mark `PARTIAL`, skip pruning) or `"fail"`. |
 | `follow_symlinks` | `[defaults]` / job | `false` | Follow symlinks/junctions when scanning (not recommended on Windows). |
+| `write_root_config` | `[defaults]` | `true` | Maintain `backup_manifest.json` (multi-timestamp index) and a `backup.toml` copy at `destination_root` (skipped when unchanged for zero sync churn). |
 | `ignore` | `[defaults]` / job | `[]` | Glob rules; job rules append after defaults so `!` can override. |
 | `src` | `[[jobs]]` | *(required)* | File/folder path or list of paths (basenames must be unique in a list). |
 | `dst` | `[[jobs]]` | *(required)* | Relative path under `destination_root` or an absolute path. |
@@ -226,7 +243,7 @@ Register a user-level scheduled task (no Administrator privileges required):
 
 - **Atomic staging:** Archives are built in `%TEMP%\backup_tool` (or `staging_dir`). Same-drive moves use `os.replace`; cross-drive moves copy to `~$<name>.tmp` and then atomically replace with lock retries.
 - **Write-access preflight:** Creates and deletes a tiny probe file (`~$backup_write_test_*.tmp`) before compressing or restoring, reliably catching Windows NTFS ACLs and Defender Controlled Folder Access.
-- **Self-describing archives:** Stores compact JSON metadata inside `ZipFile.comment` (job name, `wrap_root`, source file/dir map) — zero clutter when unzipped manually, yet lets `restore --in-place` accurately restore deleted single files and multi-source jobs.
+- **Self-describing backups & snapshots:** Stores versioned JSON metadata inside `ZipFile.comment` for `zip` archives, `.backup_manifest.json` inside `copy` and `mirror` folders, and a relocatable `backup_manifest.json` (multi-timestamp snapshot index) plus latest `backup.toml` copy at `destination_root` — letting `restore --from <path>` work without a local config even after moving drives.
 - **Safe junction skipping:** Windows junction points (e.g. `My Music` inside `Documents`) and symlinks are skipped safely by default.
 - **Mirror safety marker:** `mirror` mode refuses to touch non-empty folders missing a matching `.backup_tool_mirror` marker (unless `--force` is passed) and skips stale-file deletion if any source file was locked.
 - **Local state & lockfile:** `.backup_state.json` and `.backup_tool.lock` live next to `backup.toml` with Win32 PID liveness checks and stale-lock recovery.
@@ -254,7 +271,8 @@ backup-tool/
 ├── backup.example.toml          # Annotated starter configuration
 ├── pyproject.toml               # Zero-dependency project & pytest config
 ├── src/backup_tool/
-│   ├── config.py                # TOML parsing, env expansion & validation
+│   ├── config.py                # TOML parsing, versioning, env expansion & validation
+│   ├── manifest.py              # Versioned snapshot & root manifest read/write + safe paths
 │   ├── matcher.py               # Glob-to-regex filtering & safe junction skip
 │   ├── fingerprint.py           # mtime/SHA-256 change detection & state store
 │   ├── locking.py               # Stale-safe PID lockfile

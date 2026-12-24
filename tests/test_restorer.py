@@ -146,9 +146,15 @@ def test_restore_crc_verification_catches_corruption(tmp_path: Path) -> None:
     match = collect_files(job.sources, [])
     res = create_zip_backup(job, match.files, match.source_metas, _quiet_console())
 
-    # Flip a byte inside the compressed payload to break CRC
+    # Flip a byte inside the compressed payload to break CRC (skip local header + extra field)
+    import struct
+
+    with zipfile.ZipFile(res.artifact_path, "r") as zf:
+        info = zf.infolist()[0]
     data = bytearray(res.artifact_path.read_bytes())
-    data[len(data) // 3] ^= 0xFF
+    fname_len, extra_len = struct.unpack_from("<HH", data, info.header_offset + 26)
+    payload_offset = info.header_offset + 30 + fname_len + extra_len
+    data[payload_offset] ^= 0xFF
     res.artifact_path.write_bytes(bytes(data))
 
     with pytest.raises(RestoreError, match="CRC|Cannot open"):
@@ -291,3 +297,223 @@ def test_restore_edge_cases_and_dry_run(tmp_path: Path) -> None:
     with patch("backup_tool.restorer.shutil.copy2", side_effect=OSError("io err")):
         res_fail = restore_job(copy_job, RestoreOptions(to_dir=copy_out2), _quiet_console())
     assert res_fail.failed == 1
+
+
+def test_copy_and_mirror_in_place_restore_from_snapshot_manifest(tmp_path: Path) -> None:
+    from backup_tool.archiver import create_mirror_backup
+    from backup_tool.manifest import SNAPSHOT_MANIFEST_NAME
+
+    f1 = tmp_path / "settings.json"
+    f1.write_text('{"v":1}', encoding="utf-8")
+    d1 = tmp_path / "profiles"
+    d1.mkdir()
+    (d1 / "u.ini").write_text("user=bob", encoding="utf-8")
+
+    # Copy multi-source snapshot
+    copy_job = _make_job(tmp_path, [f1, d1], tmp_path / "copy_dst", mode="copy")
+    match = collect_files(copy_job.sources, [])
+    c_res = create_copy_backup(copy_job, match.files, _quiet_console(), source_metas=match.source_metas)
+    assert (c_res.artifact_path / SNAPSHOT_MANIFEST_NAME).is_file()
+
+    # Delete originals and restore --in-place WITHOUT relying on job.sources
+    f1.unlink()
+    (d1 / "u.ini").unlink()
+    empty_sources_job = _make_job(tmp_path, [], copy_job.dst, mode="copy")
+    r_copy = restore_job(empty_sources_job, RestoreOptions(in_place=True), _quiet_console())
+    assert r_copy.restored == 2
+    assert f1.read_text(encoding="utf-8") == '{"v":1}'
+    assert (d1 / "u.ini").read_text(encoding="utf-8") == "user=bob"
+    assert not (d1 / SNAPSHOT_MANIFEST_NAME).exists()
+
+    # Mirror snapshot
+    mirror_job = _make_job(tmp_path, [f1, d1], tmp_path / "mirror_dst", mode="mirror")
+    mirror_job.timestamp = False
+    create_mirror_backup(mirror_job, match.files, _quiet_console(), source_metas=match.source_metas)
+    f1.unlink()
+    (d1 / "u.ini").unlink()
+    empty_mirror_job = _make_job(tmp_path, [], mirror_job.dst, mode="mirror")
+    empty_mirror_job.timestamp = False
+    r_mir = restore_job(empty_mirror_job, RestoreOptions(in_place=True), _quiet_console())
+    assert r_mir.restored == 2
+    assert not (d1 / SNAPSHOT_MANIFEST_NAME).exists()
+
+
+def test_standalone_from_all_5_levels_and_relocation(tmp_path: Path) -> None:
+    import json
+    import shutil
+    from backup_tool.config import load_config
+    from backup_tool.manifest import ROOT_MANIFEST_NAME
+    from backup_tool.restorer import resolve_standalone_source, restore_snapshot
+    from backup_tool.runner import run_backups
+
+    src = tmp_path / "src"
+    src.mkdir()
+    doc = src / "doc.txt"
+    doc.write_text("v1", encoding="utf-8")
+    # Include a user backup.toml inside the backed-up repo to test false-positive guard
+    (src / "backup.toml").write_text("[defaults]\ndestination_root='X:\\\\No'\n[[jobs]]\nname='x'\nsrc='a'\ndst='b'\n", encoding="utf-8")
+
+    root1 = tmp_path / "backups_orig"
+    root1.mkdir()
+    cfg_path = tmp_path / "backup.toml"
+    cfg_path.write_text(
+        f"""
+config_version = 1
+[defaults]
+destination_root = {str(root1)!r}
+staging_dir = {str(tmp_path / 'staging')!r}
+
+[[jobs]]
+name = "docs"
+src = {str(src)!r}
+dst = "personal/docs"
+
+[[jobs]]
+name = "docs-copy"
+src = {str(src)!r}
+dst = "personal/docs-copy"
+mode = "copy"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    run_backups(cfg, _quiet_console(), force=True)
+    doc.write_text("v2", encoding="utf-8")
+    run_backups(cfg, _quiet_console(), force=True)
+
+    # Move entire backup root to a brand-new location
+    root2 = tmp_path / "backups_moved"
+    shutil.move(str(root1), str(root2))
+
+    # Level 1: single zip file
+    zips = sorted((root2 / "personal" / "docs").glob("docs_*.zip"))
+    assert len(zips) == 2
+    s_zip = resolve_standalone_source(zips[0], job_name="wrong_name")
+    assert s_zip.kind == "zip"
+    assert s_zip.warnings  # mismatch warning
+    out1 = tmp_path / "out_zip"
+    restore_snapshot(s_zip.job, s_zip.snapshots[0], RestoreOptions(to_dir=out1), _quiet_console())
+    assert (out1 / "doc.txt").read_text(encoding="utf-8") == "v1"
+
+    # Level 2: backup root (list jobs, then restore specific older snapshot)
+    s_root_list = resolve_standalone_source(root2)
+    assert s_root_list.kind == "backup_root"
+    assert {j["name"] for j in s_root_list.root_jobs} == {"docs", "docs-copy"}
+
+    s_root_job = resolve_standalone_source(root2, job_name="docs")
+    assert s_root_job.kind == "backup_root"
+    assert len(s_root_job.snapshots) == 2
+    out2 = tmp_path / "out_root_old"
+    restore_snapshot(
+        s_root_job.job, s_root_job.snapshots[1], RestoreOptions(to_dir=out2), _quiet_console()
+    )
+    assert (out2 / "doc.txt").read_text(encoding="utf-8") == "v1"
+
+    # Level 3: single copy snapshot containing user's backup.toml must NOT be treated as backup_root
+    copy_snaps = sorted((root2 / "personal" / "docs-copy").iterdir())
+    assert len(copy_snaps) == 2
+    s_snap_dir = resolve_standalone_source(copy_snaps[0])
+    assert s_snap_dir.kind == "snapshot_dir"
+    assert s_snap_dir.job.name == "docs-copy"
+
+    # Level 4: job multi-snapshot folder (both zip and copy)
+    s_job_zip = resolve_standalone_source(root2 / "personal" / "docs")
+    assert s_job_zip.kind == "job_dir"
+    assert len(s_job_zip.snapshots) == 2
+    s_job_copy = resolve_standalone_source(root2 / "personal" / "docs-copy")
+    assert s_job_copy.kind == "job_dir"
+    assert len(s_job_copy.snapshots) == 2
+
+    # Level 5: backup root missing backup_manifest.json falls back to backup.toml
+    (root2 / ROOT_MANIFEST_NAME).unlink()
+    s_toml_root = resolve_standalone_source(root2, job_name="docs")
+    assert s_toml_root.kind == "backup_root"
+    assert len(s_toml_root.snapshots) == 2
+
+    # Level 6: plain directory snapshot without any manifest
+    plain_dir = tmp_path / "legacy_plain"
+    plain_dir.mkdir()
+    (plain_dir / "old.txt").write_text("legacy", encoding="utf-8")
+    s_plain = resolve_standalone_source(plain_dir)
+    assert s_plain.kind == "snapshot_dir"
+    out_plain = tmp_path / "out_plain"
+    restore_snapshot(s_plain.job, s_plain.snapshots[0], RestoreOptions(to_dir=out_plain), _quiet_console())
+    assert (out_plain / "old.txt").read_text(encoding="utf-8") == "legacy"
+
+    # Security: tampered root manifest path traversal rejected
+    (root2 / ROOT_MANIFEST_NAME).write_text(
+        json.dumps(
+            {
+                "tool": "backup_tool",
+                "schema_version": 1,
+                "jobs": {"evil": {"name": "evil", "mode": "zip", "dst_rel": "../../outside", "snapshots": []}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RestoreError, match="traversal|escapes"):
+        resolve_standalone_source(root2, job_name="evil")
+
+
+def test_manifest_schema_gates_and_source_validation(tmp_path: Path) -> None:
+    import json
+    from backup_tool.manifest import (
+        SNAPSHOT_MANIFEST_NAME,
+        parse_source_metas,
+        rel_posix_under,
+        safe_resolve_under,
+    )
+    from backup_tool.restorer import resolve_standalone_source
+
+    # Incompatible min_schema_version in zip comment rejected
+    future_zip = tmp_path / "future.zip"
+    with zipfile.ZipFile(future_zip, "w") as zf:
+        zf.comment = json.dumps(
+            {"tool": "backup_tool", "schema_version": 99, "min_schema_version": 99}
+        ).encode("utf-8")
+        zf.writestr("a.txt", "hi")
+    with pytest.raises(RestoreError, match="Upgrade backup_tool"):
+        resolve_standalone_source(future_zip)
+
+    # Additive newer schema_version in .backup_manifest.json warns cleanly
+    snap_dir = tmp_path / "snap_v2"
+    snap_dir.mkdir()
+    (snap_dir / "a.txt").write_text("hi", encoding="utf-8")
+    (snap_dir / SNAPSHOT_MANIFEST_NAME).write_text(
+        json.dumps(
+            {
+                "tool": "backup_tool",
+                "schema_version": 2,
+                "min_schema_version": 1,
+                "job": "j",
+                "mode": "copy",
+                "sources": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    src_v2 = resolve_standalone_source(snap_dir)
+    assert any("newer manifest schema version 2" in w for w in src_v2.warnings)
+
+    # Malformed source entries filtered out safely
+    valid = parse_source_metas(
+        [
+            {"path": "C:/ok", "kind": "dir", "prefix": "ok"},
+            {"path": "C:/bad", "kind": "symlink", "prefix": "bad"},
+            {"path": "C:/bad2", "kind": "dir", "prefix": "../evil"},
+            {"path": "", "kind": "file", "prefix": ""},
+        ]
+    )
+    assert len(valid) == 1
+    assert valid[0].prefix == "ok"
+
+    # rel_posix_under & safe_resolve_under edge cases
+    assert rel_posix_under(tmp_path, tmp_path) == "."
+    assert rel_posix_under(tmp_path.parent, tmp_path) is None
+    assert safe_resolve_under(tmp_path, ".") == tmp_path.resolve()
+    with pytest.raises(ValueError, match="absolute"):
+        safe_resolve_under(tmp_path, "/etc/passwd")
+    with pytest.raises(ValueError, match="drive-qualified"):
+        safe_resolve_under(tmp_path, "C:/Windows")
+    with pytest.raises(ValueError, match="traversal"):
+        safe_resolve_under(tmp_path, "../escape")

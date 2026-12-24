@@ -1,3 +1,6 @@
+config_version = 1
+# min_config_version = 1                 # optional: block older tools if a config requires newer features
+
 [defaults]
 destination_root = "%USERPROFILE%\\Backups"
 staging_dir = "%TEMP%\\backup_tool"    # optional override; defaults to system temp directory
@@ -11,6 +14,7 @@ max_age_days = 30                      # prune snapshots older than N days (0 = 
 skip_if_unchanged = true               # skip backup if matched files didn't change
 change_detection = "mtime"             # "mtime" (fast: size+mtime) | "hash" (SHA-256 content)
 on_locked = "warn"                     # "warn" (skip locked file, mark PARTIAL) | "fail" (abort job)
+write_root_config = true               # write backup_manifest.json + backup.toml copy at destination_root
 ignore = [
     "*.tmp",
     "*.log",

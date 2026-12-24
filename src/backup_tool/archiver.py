@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime
 import json
 import os
@@ -12,11 +12,19 @@ import time
 import zipfile
 
 from backup_tool import __version__
-from backup_tool.config import JobConfig
+from backup_tool.config import CURRENT_CONFIG_VERSION, JobConfig
 from backup_tool.console import Console, format_bytes
+from backup_tool.manifest import (
+    MIRROR_MARKER_NAME,
+    SNAPSHOT_MANIFEST_NAME,
+    SNAPSHOT_METADATA_FILES,
+    build_snapshot_metadata,
+    derive_source_metas,
+    replace_with_retry,
+    write_snapshot_manifest,
+)
 from backup_tool.matcher import MatchedFile, SourceMeta
 
-MIRROR_MARKER_NAME = ".backup_tool_mirror"
 _CHUNK_SIZE = 1024 * 1024  # 1 MB
 _MAX_ZIP_COMMENT = 65000
 _MTIME_TOLERANCE_NS = 1_000_000  # 1 ms for NTFS/copy2 rounding
@@ -98,19 +106,13 @@ def _same_drive(a: Path, b: Path) -> bool:
 
 
 def _replace_with_retry(src: Path, dst: Path, retries: int = 3) -> None:
-    delay = 0.4
-    last_exc: Exception | None = None
-    for attempt in range(retries):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError as exc:
-            last_exc = exc
-            if attempt + 1 < retries:
-                time.sleep(delay)
-                delay *= 2.0
-    assert last_exc is not None
-    raise last_exc
+    replace_with_retry(
+        src,
+        dst,
+        retries=retries,
+        replace_fn=os.replace,
+        sleep_fn=time.sleep,
+    )
 
 
 def finalize_staged_file(staged_tmp: Path, final_path: Path) -> None:
@@ -138,15 +140,23 @@ def finalize_staged_file(staged_tmp: Path, final_path: Path) -> None:
             pass
 
 
-def _build_zip_comment(job: JobConfig, source_metas: list[SourceMeta], created_at: str) -> bytes:
-    payload = {
-        "tool": "backup_tool",
-        "version": __version__,
-        "job": job.name,
-        "wrap_root": job.wrap_root,
-        "created_at": created_at,
-        "sources": [asdict(m) for m in source_metas],
-    }
+def _build_zip_comment(
+    job: JobConfig,
+    source_metas: list[SourceMeta],
+    created_at: str,
+    *,
+    config_version: int = CURRENT_CONFIG_VERSION,
+    files_written: int | None = None,
+    partial: bool = False,
+) -> bytes:
+    payload = build_snapshot_metadata(
+        job,
+        source_metas,
+        created_at,
+        config_version=config_version,
+        files_written=files_written,
+        partial=partial,
+    )
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     if len(raw) <= _MAX_ZIP_COMMENT:
         return raw
@@ -181,7 +191,10 @@ def _folder_of(rel_posix: str) -> str:
 def _dir_size(path: Path) -> int:
     total = 0
     for root, _dirs, files in os.walk(path):
+        is_root = Path(root) == path
         for fname in files:
+            if is_root and fname in SNAPSHOT_METADATA_FILES:
+                continue
             try:
                 total += os.path.getsize(os.path.join(root, fname))
             except OSError:
@@ -215,6 +228,7 @@ def create_zip_backup(
     source_metas: list[SourceMeta],
     console: Console,
     now: datetime | None = None,
+    config_version: int = CURRENT_CONFIG_VERSION,
 ) -> ArchiveResult:
     """Create a staged .zip archive in staging_dir and atomically finalize it into job.dst."""
     now = now or datetime.now()
@@ -249,7 +263,6 @@ def create_zip_backup(
             compresslevel=job.compression_level,
             allowZip64=True,
         ) as zf:
-            zf.comment = _build_zip_comment(job, source_metas, now.isoformat(timespec="seconds"))
             for idx, mf in enumerate(files, start=1):
                 folder = _folder_of(mf.rel_posix)
                 if folder and folder not in seen_dirs:
@@ -299,6 +312,16 @@ def create_zip_backup(
                     speed_bps=bytes_written / elapsed,
                 )
 
+            # Set comment after loop so files_written and partial reflect final state
+            zf.comment = _build_zip_comment(
+                job,
+                source_metas,
+                now.isoformat(timespec="seconds"),
+                config_version=config_version,
+                files_written=files_written,
+                partial=bool(locked_files),
+            )
+
         console.finish_progress()
         finalize_staged_file(staged_tmp, final_path)
     except Exception:
@@ -325,6 +348,8 @@ def create_copy_backup(
     files: list[MatchedFile],
     console: Console,
     now: datetime | None = None,
+    source_metas: list[SourceMeta] | None = None,
+    config_version: int = CURRENT_CONFIG_VERSION,
 ) -> ArchiveResult:
     """Copy matched files into a structured (optionally timestamped) destination folder."""
     now = now or datetime.now()
@@ -383,6 +408,17 @@ def create_copy_backup(
     finally:
         console.finish_progress()
 
+    metas = source_metas if source_metas is not None else derive_source_metas(job.sources)
+    write_snapshot_manifest(
+        target_dir,
+        job,
+        metas,
+        now.isoformat(timespec="seconds"),
+        config_version=config_version,
+        files_written=files_written,
+        partial=bool(locked_files),
+    )
+
     return ArchiveResult(
         artifact_path=target_dir,
         files_written=files_written,
@@ -427,8 +463,12 @@ def create_mirror_backup(
     files: list[MatchedFile],
     console: Console,
     force: bool = False,
+    source_metas: list[SourceMeta] | None = None,
+    now: datetime | None = None,
+    config_version: int = CURRENT_CONFIG_VERSION,
 ) -> ArchiveResult:
     """Incrementally mirror matched files into job.dst and prune stale files if clean."""
+    now = now or datetime.now()
     _check_mirror_marker(job.dst, job.name, force=force)
     job.dst.mkdir(parents=True, exist_ok=True)
     _write_mirror_marker(job.dst, job.name)
@@ -506,7 +546,7 @@ def create_mirror_backup(
             for fname in filenames:
                 fpath = root_path / fname
                 rel = fpath.relative_to(job.dst).as_posix()
-                if rel == MIRROR_MARKER_NAME:
+                if root_path == job.dst and rel in SNAPSHOT_METADATA_FILES:
                     continue
                 key = rel.lower() if os.name == "nt" else rel
                 if key not in expected_rel:
@@ -522,6 +562,17 @@ def create_mirror_backup(
             f"Skipping stale-file cleanup in mirror '{job.dst}' because "
             f"{len(locked_files)} source file(s) were locked."
         )
+
+    metas = source_metas if source_metas is not None else derive_source_metas(job.sources)
+    write_snapshot_manifest(
+        job.dst,
+        job,
+        metas,
+        now.isoformat(timespec="seconds"),
+        config_version=config_version,
+        files_written=files_written,
+        partial=bool(locked_files),
+    )
 
     return ArchiveResult(
         artifact_path=job.dst,

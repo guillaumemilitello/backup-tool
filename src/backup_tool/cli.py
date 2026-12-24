@@ -17,7 +17,9 @@ from backup_tool.restorer import (
     RestoreOptions,
     list_job_snapshots,
     list_snapshot_files,
+    resolve_standalone_source,
     restore_job,
+    restore_snapshot,
     select_snapshot,
 )
 from backup_tool.runner import run_backups
@@ -91,7 +93,18 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # restore
     p_restore = sub.add_parser("restore", parents=[common_sub], help="List or restore job snapshots")
-    p_restore.add_argument("job", help="Job name to restore from")
+    p_restore.add_argument(
+        "job",
+        nargs="?",
+        default=None,
+        help="Job name to restore from (optional when using --from on a single archive/folder or --list on a backup root)",
+    )
+    p_restore.add_argument(
+        "--from",
+        dest="from_path",
+        default=None,
+        help="Restore directly from a .zip archive, snapshot folder, job folder, or backup root without backup.toml",
+    )
     p_restore.add_argument("--list", action="store_true", help="List available snapshots for the job")
     p_restore.add_argument(
         "--list-files", action="store_true", help="List files inside the selected snapshot"
@@ -133,7 +146,7 @@ def _inject_default_subcommand(argv: list[str]) -> list[str]:
     if any(tok in ("-h", "--help", "--version") for tok in argv):
         return argv
     # Find the first positional token (skipping flag values)
-    value_flags = {"-c", "--config", "-j", "--job", "--state-file"}
+    value_flags = {"-c", "--config", "-j", "--job", "--state-file", "--from"}
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -156,7 +169,9 @@ def _cmd_init(config_path: Path, force: bool, console: Console) -> int:
         )
         return EXIT_CONFIG_ERROR
 
-    template = """[defaults]
+    template = """config_version = 1
+
+[defaults]
 destination_root = "%USERPROFILE%\\\\Backups"
 staging_dir = "%TEMP%\\\\backup_tool"
 mode = "zip"                           # "zip" | "copy" | "mirror"
@@ -169,6 +184,7 @@ max_age_days = 30
 skip_if_unchanged = true
 change_detection = "mtime"             # "mtime" (fast) | "hash" (SHA-256)
 on_locked = "warn"                     # "warn" | "fail"
+write_root_config = true
 ignore = [
     "*.tmp",
     "*.log",
@@ -201,12 +217,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "init":
         return _cmd_init(config_path, force=args.force, console=console)
 
+    if args.command == "restore" and args.from_path:
+        return _cmd_restore_standalone(args, console)
+
+    if args.command == "restore" and not args.job:
+        console.error("Specify a job name or pass --from <path>.")
+        return EXIT_CONFIG_ERROR
+
     try:
         state_override = Path(args.state_file) if getattr(args, "state_file", None) else None
         config = load_config(config_path, state_file_override=state_override)
     except ConfigError as exc:
         console.error(str(exc))
         return EXIT_CONFIG_ERROR
+
+    for warning in config.warnings:
+        console.warn(warning)
 
     if args.command == "backup":
         if args.list:
@@ -288,3 +314,88 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parser.print_help()
     return EXIT_CONFIG_ERROR
+
+
+def _cmd_restore_standalone(args: argparse.Namespace, console: Console) -> int:
+    """Handle restore --from <path> without requiring a local backup.toml."""
+    try:
+        src = resolve_standalone_source(Path(args.from_path), job_name=args.job)
+    except RestoreError as exc:
+        console.error(str(exc))
+        return EXIT_FAILED
+
+    for warning in src.warnings:
+        console.warn(warning)
+
+    if src.kind == "backup_root" and src.job is None:
+        if args.list:
+            console.emit_line(
+                console.style(f"Jobs in backup root '{args.from_path}':", "bold_cyan"),
+                level="INFO",
+            )
+            if not src.root_jobs:
+                console.emit_line("  (no jobs recorded)", level="INFO")
+                return EXIT_OK
+            name_w = max(len("Job"), max(len(j["name"]) for j in src.root_jobs))
+            if console.is_tty:
+                console.emit_line(
+                    console.style(
+                        f"  {'Job':<{name_w}}  {'Mode':<6}  {'Snapshots':>9}  {'Last Backup'}",
+                        "bold",
+                    )
+                )
+            for j in src.root_jobs:
+                console.emit_line(
+                    f"  {j['name']:<{name_w}}  {j['mode']:<6}  {j['snapshot_count']:>9}  {j['last_backup_at']}",
+                    level="INFO",
+                )
+            return EXIT_OK
+        available = ", ".join(j["name"] for j in src.root_jobs) or "(none)"
+        console.error(
+            f"Specify a job name when restoring from a backup root (available: {available}). "
+            f"Use --list to inspect jobs."
+        )
+        return EXIT_FAILED
+
+    assert src.job is not None
+    try:
+        if args.list:
+            console.print_snapshot_table(src.job.name, src.snapshots)
+            return EXIT_OK
+
+        if args.list_files:
+            snap = select_snapshot(src.snapshots, args.snapshot)
+            entries = list_snapshot_files(src.job, snap)
+            console.emit_line(
+                console.style(f"Files in '{snap.name}' ({len(entries)} files):", "bold_cyan"),
+                level="INFO",
+            )
+            for entry in entries:
+                console.emit_line(
+                    f"  {entry.rel_posix}  {console.style('(' + format_bytes(entry.size) + ')', 'gray')}",
+                    level="INFO",
+                )
+            return EXIT_OK
+
+        snap = select_snapshot(src.snapshots, args.snapshot)
+        opts = RestoreOptions(
+            snapshot=args.snapshot,
+            includes=args.includes,
+            excludes=args.excludes,
+            to_dir=Path(args.to_dir) if args.to_dir else None,
+            in_place=args.in_place,
+            overwrite=args.overwrite,
+            dry_run=args.dry_run,
+            verify=not args.no_verify,
+        )
+        result = restore_snapshot(
+            src.job,
+            snap,
+            opts,
+            console=console,
+            fallback_sources=src.fallback_sources,
+        )
+        return EXIT_FAILED if result.failed else EXIT_OK
+    except RestoreError as exc:
+        console.error(str(exc))
+        return EXIT_FAILED

@@ -261,3 +261,138 @@ enabled = false
     r_dry, code_dry = run_backups(load_config(cfg_dry), Console(stream=io.StringIO(), force_tty=False, verbose=True), dry_run=True, force=True)
     assert code_dry == EXIT_OK
     assert r_dry[0].status == "DRY-RUN"
+
+
+def test_root_manifest_multi_timestamp_merge_zero_churn_and_bootstrap(tmp_path: Path) -> None:
+    from backup_tool.manifest import ROOT_CONFIG_COPY_NAME, ROOT_MANIFEST_NAME
+    from backup_tool.restorer import resolve_standalone_source
+
+    src1 = tmp_path / "src1"
+    src1.mkdir()
+    (src1 / "a.txt").write_text("v1", encoding="utf-8")
+    src2 = tmp_path / "src2"
+    src2.mkdir()
+    (src2 / "b.txt").write_text("v1", encoding="utf-8")
+    dst = tmp_path / "backups"
+    dst.mkdir()
+
+    cfg_path = tmp_path / "backup.toml"
+    cfg_path.write_text(
+        f"""
+config_version = 1
+[defaults]
+destination_root = {str(dst)!r}
+staging_dir = {str(tmp_path / 'staging')!r}
+keep_last = 2
+max_age_days = 0
+
+[[jobs]]
+name = "job1"
+src = {str(src1)!r}
+dst = "job1"
+
+[[jobs]]
+name = "job2"
+src = {str(src2)!r}
+dst = "job2"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    manifest_file = dst / ROOT_MANIFEST_NAME
+    root_cfg_copy = dst / ROOT_CONFIG_COPY_NAME
+
+    # Dry-run writes nothing to destination_root
+    run_backups(cfg, Console(stream=io.StringIO(), force_tty=False), dry_run=True)
+    assert not manifest_file.exists()
+    assert not root_cfg_copy.exists()
+
+    # Run job1 only, then job2 only -> both preserved in merged manifest
+    run_backups(cfg, Console(stream=io.StringIO(), force_tty=False), selected_jobs=["job1"])
+    run_backups(cfg, Console(stream=io.StringIO(), force_tty=False), selected_jobs=["job2"])
+    m = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert set(m["jobs"].keys()) == {"job1", "job2"}
+    assert len(m["jobs"]["job1"]["snapshots"]) == 1
+    assert len(m["jobs"]["job2"]["snapshots"]) == 1
+    assert root_cfg_copy.is_file()
+
+    # Zero churn: unchanged SKIPPED run does not rewrite manifest or config copy
+    m_mtime = manifest_file.stat().st_mtime_ns
+    c_mtime = root_cfg_copy.stat().st_mtime_ns
+    time.sleep(0.02)
+    r_skip, _ = run_backups(cfg, Console(stream=io.StringIO(), force_tty=False))
+    assert all(r.status == "SKIPPED" for r in r_skip)
+    assert manifest_file.stat().st_mtime_ns == m_mtime
+    assert root_cfg_copy.stat().st_mtime_ns == c_mtime
+
+    # Upgrade bootstrap: deleting backup_manifest.json re-creates & backfills on SKIPPED run
+    manifest_file.unlink()
+    run_backups(cfg, Console(stream=io.StringIO(), force_tty=False))
+    assert manifest_file.is_file()
+    m_boot = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert len(m_boot["jobs"]["job1"]["snapshots"]) == 1
+
+    # Multiple forced backups + retention pruning + timestamp_format change
+    run_backups(cfg, Console(stream=io.StringIO(), force_tty=False), selected_jobs=["job1"], force=True)
+    run_backups(cfg, Console(stream=io.StringIO(), force_tty=False), selected_jobs=["job1"], force=True)
+    m_multi = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert len(m_multi["jobs"]["job1"]["snapshots"]) == 2  # keep_last = 2 pruned the 1st
+
+    # Change timestamp_format and remove job2 from config:
+    # - old job1 snapshots remain discoverable via manifest union
+    # - job2 remains preserved in backup_manifest.json
+    cfg_path.write_text(
+        f"""
+config_version = 1
+[defaults]
+destination_root = {str(dst)!r}
+staging_dir = {str(tmp_path / 'staging')!r}
+timestamp_format = "%Y%m%d-%H%M%S"
+keep_last = 5
+max_age_days = 0
+
+[[jobs]]
+name = "job1"
+src = {str(src1)!r}
+dst = "job1"
+""",
+        encoding="utf-8",
+    )
+    run_backups(load_config(cfg_path), Console(stream=io.StringIO(), force_tty=False), force=True)
+    m_after = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert "job2" in m_after["jobs"]
+    assert len(m_after["jobs"]["job1"]["snapshots"]) == 3
+    standalone = resolve_standalone_source(dst, job_name="job1")
+    assert len(standalone.snapshots) == 3
+
+    # write_root_config = false suppresses writes (use separate config file so cfg_path is preserved)
+    no_root_dst = tmp_path / "no_root_backups"
+    no_root_dst.mkdir()
+    no_root_cfg = tmp_path / "no_root.toml"
+    no_root_cfg.write_text(
+        f"""
+[defaults]
+destination_root = {str(no_root_dst)!r}
+staging_dir = {str(tmp_path / 'staging')!r}
+write_root_config = false
+
+[[jobs]]
+name = "docs"
+src = {str(src1)!r}
+dst = "docs"
+""",
+        encoding="utf-8",
+    )
+    run_backups(load_config(no_root_cfg), Console(stream=io.StringIO(), force_tty=False))
+    assert not (no_root_dst / ROOT_MANIFEST_NAME).exists()
+    assert not (no_root_dst / ROOT_CONFIG_COPY_NAME).exists()
+
+    # Incompatible existing root manifest is NOT clobbered
+    manifest_file.write_text(
+        json.dumps({"tool": "backup_tool", "schema_version": 99, "min_schema_version": 99, "jobs": {}}),
+        encoding="utf-8",
+    )
+    out_buf = io.StringIO()
+    run_backups(load_config(cfg_path), Console(stream=out_buf, force_tty=False), force=True)
+    assert "Could not update root backup metadata" in out_buf.getvalue()
+    assert json.loads(manifest_file.read_text(encoding="utf-8"))["min_schema_version"] == 99

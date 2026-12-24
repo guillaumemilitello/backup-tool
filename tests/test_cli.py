@@ -47,6 +47,7 @@ def test_cli_init(tmp_path: Path) -> None:
     cfg = tmp_path / "new.toml"
     assert main(["init", "-c", str(cfg)]) == EXIT_OK
     content = cfg.read_text(encoding="utf-8")
+    assert "config_version = 1" in content
     assert "destination_root" in content
     assert "staging_dir" in content
 
@@ -109,3 +110,62 @@ def test_cli_restore_flow(tmp_path: Path, capsys: pytest.CaptureFixture[str]) ->
 
     # Error when neither --to nor --in-place given
     assert main(["-c", str(cfg), "restore", "docs"]) == EXIT_FAILED
+
+
+def test_cli_standalone_restore_and_future_config_warnings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "note.txt").write_text("standalone", encoding="utf-8")
+    dst = tmp_path / "backups"
+    cfg = tmp_path / "backup.toml"
+    cfg.write_text(
+        f"""config_version = 2
+
+[defaults]
+destination_root = "{dst.as_posix()}"
+staging_dir = "{(tmp_path / 'staging').as_posix()}"
+future_default = true
+
+[[jobs]]
+name = "docs"
+src = "{src.as_posix()}"
+dst = "docs"
+""",
+        encoding="utf-8",
+    )
+
+    # Backup runs with forward-compat warning on config_version = 2
+    assert main(["-c", str(cfg)]) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "config_version 2" in out
+    assert "future_default" in out
+
+    # Neither job nor --from rejected
+    assert main(["-c", str(cfg), "restore"]) == EXIT_CONFIG_ERROR
+
+    # Standalone --from backup root --list
+    assert main(["restore", "--from", str(dst), "--list"]) == EXIT_OK
+    assert "docs" in capsys.readouterr().out
+
+    # Standalone --from backup root without job and without --list fails cleanly
+    assert main(["restore", "--from", str(dst)]) == EXIT_FAILED
+
+    # Standalone --from backup root with job --list-files and --to
+    assert main(["restore", "docs", "--from", str(dst), "--list-files"]) == EXIT_OK
+    assert "note.txt" in capsys.readouterr().out
+
+    out_root = tmp_path / "out_root"
+    assert main(["restore", "docs", "--from", str(dst), "--to", str(out_root)]) == EXIT_OK
+    assert (out_root / "note.txt").read_text(encoding="utf-8") == "standalone"
+
+    # Standalone --from job dir --list
+    assert main(["restore", "--from", str(dst / "docs"), "--list"]) == EXIT_OK
+    assert "docs_" in capsys.readouterr().out
+
+    # Standalone --from single zip
+    zip_file = next((dst / "docs").glob("docs_*.zip"))
+    out_zip = tmp_path / "out_zip"
+    assert main(["restore", "--from", str(zip_file), "--to", str(out_zip)]) == EXIT_OK
+    assert (out_zip / "note.txt").read_text(encoding="utf-8") == "standalone"

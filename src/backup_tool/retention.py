@@ -11,6 +11,8 @@ import shutil
 
 from backup_tool.config import JobConfig
 
+_SNAPSHOT_METADATA_FILENAMES = frozenset({".backup_tool_mirror", ".backup_manifest.json"})
+
 # Map common strftime directives to regex capture fragments
 _STRFTIME_REGEX: dict[str, str] = {
     "%Y": r"\d{4}",
@@ -63,10 +65,24 @@ def _compile_snapshot_regex(job: JobConfig) -> re.Pattern[str]:
     return re.compile(pattern, flags)
 
 
+def parse_collision_index(name: str, job: JobConfig) -> int:
+    """Extract the same-second collision suffix (_1, _2, ...) from a snapshot name."""
+    if not job.timestamp or job.mode == "mirror":
+        return 0
+    rx = _compile_snapshot_regex(job)
+    m = rx.match(name)
+    if not m or not m.group("col"):
+        return 0
+    return int(m.group("col"))
+
+
 def _dir_size(path: Path) -> int:
     total = 0
     for root, _dirs, files in os.walk(path):
+        is_root = Path(root) == path
         for fname in files:
+            if is_root and fname in _SNAPSHOT_METADATA_FILENAMES:
+                continue
             try:
                 total += os.path.getsize(os.path.join(root, fname))
             except OSError:

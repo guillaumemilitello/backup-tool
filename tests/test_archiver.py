@@ -337,3 +337,81 @@ def test_archiver_copy_and_mirror_edge_cases(tmp_path: Path, monkeypatch: pytest
     job_mf = _make_job(tmp_path, src, tmp_path / "dst_mf", mode="mirror", on_locked="fail")
     with pytest.raises(PermissionError):
         create_mirror_backup(job_mf, match_low.files, _quiet_console())
+
+
+def test_snapshot_manifests_written_for_zip_copy_and_mirror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backup_tool.manifest import SNAPSHOT_MANIFEST_NAME
+
+    src = tmp_path / "src"
+    src.mkdir()
+    good = src / "good.txt"
+    locked = src / "locked.txt"
+    good.write_text("ok", encoding="utf-8")
+    locked.write_text("busy", encoding="utf-8")
+
+    # Partial zip records partial=True and files_written=1 in comment
+    orig_open = Path.open
+
+    def block_locked(self: Path, *args, **kwargs):
+        if self == locked and args and args[0] == "rb":
+            raise PermissionError(13, "Sharing violation", str(self))
+        return orig_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", block_locked)
+    zip_job = _make_job(tmp_path, src, tmp_path / "zip_dst", mode="zip", on_locked="warn")
+    match = collect_files(zip_job.sources, [])
+    zip_res = create_zip_backup(
+        zip_job,
+        match.files,
+        match.source_metas,
+        _quiet_console(),
+        now=datetime(2026, 12, 24, 14, 0, 0),
+        config_version=2,
+    )
+    assert zip_res.partial is True
+    with zipfile.ZipFile(zip_res.artifact_path, "r") as zf:
+        zmeta = json.loads(zf.comment.decode("utf-8"))
+        assert zmeta["schema_version"] == 1
+        assert zmeta["min_schema_version"] == 1
+        assert zmeta["config_version"] == 2
+        assert zmeta["mode"] == "zip"
+        assert zmeta["partial"] is True
+        assert zmeta["files_written"] == 1
+    monkeypatch.undo()
+
+    # Copy writes .backup_manifest.json with sources
+    copy_job = _make_job(tmp_path, src, tmp_path / "copy_dst", mode="copy", timestamp=True)
+    copy_res = create_copy_backup(
+        copy_job,
+        match.files,
+        _quiet_console(),
+        now=datetime(2026, 12, 24, 14, 0, 0),
+        source_metas=match.source_metas,
+    )
+    cmeta = json.loads((copy_res.artifact_path / SNAPSHOT_MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert cmeta["tool"] == "backup_tool"
+    assert cmeta["mode"] == "copy"
+    assert cmeta["job"] == "docs"
+    assert cmeta["files_written"] == 2
+    assert cmeta["partial"] is False
+    assert cmeta["sources"][0]["path"] == str(src)
+
+    # Mirror writes .backup_manifest.json and never prunes it on subsequent sync
+    mirror_job = _make_job(tmp_path, src, tmp_path / "mirror_dst", mode="mirror", timestamp=False)
+    create_mirror_backup(mirror_job, match.files, _quiet_console(), source_metas=match.source_metas)
+    manifest_file = mirror_job.dst / SNAPSHOT_MANIFEST_NAME
+    marker_file = mirror_job.dst / MIRROR_MARKER_NAME
+    assert manifest_file.is_file()
+    assert marker_file.is_file()
+
+    locked.unlink()
+    m2 = collect_files(mirror_job.sources, [])
+    r2 = create_mirror_backup(mirror_job, m2.files, _quiet_console(), source_metas=m2.source_metas)
+    assert r2.removed_files == 1
+    assert manifest_file.is_file()
+    assert marker_file.is_file()
+    mmeta = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert mmeta["mode"] == "mirror"
+    assert mmeta["partial"] is False

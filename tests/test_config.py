@@ -525,3 +525,194 @@ dst = "j1"
     )
     with pytest.raises(ConfigError, match="non-empty string"):
         load_config(bad_src_item)
+
+
+def test_config_versioning_and_forward_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backup_tool.config import CURRENT_CONFIG_VERSION, load_jobs_from_toml_for_restore
+
+    src = tmp_path / "src"
+    src.mkdir()
+    od = tmp_path / "od"
+    od.mkdir()
+
+    # Unversioned defaults to v1 with no warnings
+    c_default = load_config(
+        _write_cfg(
+            tmp_path,
+            f"""
+[defaults]
+destination_root = {str(od)!r}
+write_root_config = false
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+        )
+    )
+    assert c_default.config_version == CURRENT_CONFIG_VERSION
+    assert c_default.min_config_version == 1
+    assert c_default.warnings == []
+    assert c_default.defaults.write_root_config is False
+
+    # Invalid version values rejected
+    for bad_ver in ("0", "-1", '"1"', "true"):
+        with pytest.raises(ConfigError, match="config_version"):
+            load_config(
+                _write_cfg(
+                    tmp_path,
+                    f"""
+config_version = {bad_ver}
+[defaults]
+destination_root = {str(od)!r}
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+                )
+            )
+
+    # min_config_version > config_version rejected
+    with pytest.raises(ConfigError, match="cannot be greater"):
+        load_config(
+            _write_cfg(
+                tmp_path,
+                f"""
+config_version = 1
+min_config_version = 2
+[defaults]
+destination_root = {str(od)!r}
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+            )
+        )
+
+    # Breaking future config refused safely
+    with pytest.raises(ConfigError, match="Upgrade backup_tool"):
+        load_config(
+            _write_cfg(
+                tmp_path,
+                f"""
+config_version = 3
+min_config_version = 2
+[defaults]
+destination_root = {str(od)!r}
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+            )
+        )
+
+    # Typo in v1 config still strictly rejected
+    with pytest.raises(ConfigError, match="unknown config key"):
+        load_config(
+            _write_cfg(
+                tmp_path,
+                f"""
+config_verison = 2
+[defaults]
+destination_root = {str(od)!r}
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+            )
+        )
+
+    # Additive future config (v2, min=1) warns and stores unknown keys in .extra
+    c_future = load_config(
+        _write_cfg(
+            tmp_path,
+            f"""
+config_version = 2
+[cloud]
+provider = "s3"
+
+[defaults]
+destination_root = {str(od)!r}
+new_default_opt = 42
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+future_flag = true
+""",
+        )
+    )
+    assert c_future.config_version == 2
+    assert c_future.extra == {"cloud": {"provider": "s3"}}
+    assert c_future.defaults.extra == {"new_default_opt": 42}
+    assert c_future.jobs[0].extra == {"future_flag": True}
+    assert len(c_future.warnings) >= 4
+
+    # Invalid enum on future config includes upgrade hint
+    with pytest.raises(ConfigError, match="upgrade backup_tool"):
+        load_config(
+            _write_cfg(
+                tmp_path,
+                f"""
+config_version = 2
+[defaults]
+destination_root = {str(od)!r}
+mode = "zstd"
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+            )
+        )
+
+    # Disaster-recovery loader ignores missing drives and unset env vars, re-anchors dst
+    monkeypatch.delenv("MISSING_PC_VAR", raising=False)
+    dr_root = tmp_path / "relocated_root"
+    dr_root.mkdir()
+    dr_cfg = _write_cfg(
+        tmp_path,
+        """
+config_version = 2
+[defaults]
+destination_root = "Z:\\\\OldBackups"
+staging_dir = "Q:\\\\OldTemp"
+
+[[jobs]]
+name = "docs"
+src = "%MISSING_PC_VAR%\\\\Docs"
+dst = "personal/docs"
+
+[[jobs]]
+name = "photos"
+src = "Z:\\\\Photos"
+dst = "Z:\\\\OldBackups\\\\media\\\\photos"
+""",
+    )
+    dr_jobs, dr_warnings = load_jobs_from_toml_for_restore(dr_cfg, dr_root)
+    assert len(dr_jobs) == 2
+    assert dr_jobs[0].dst == dr_root / "personal" / "docs"
+    assert dr_jobs[1].dst == dr_root / "media" / "photos"
+    assert dr_warnings
+
+    # Traversal in job.dst rejected by restore loader
+    bad_dr_cfg = _write_cfg(
+        tmp_path,
+        """
+[defaults]
+destination_root = "Z:\\\\OldBackups"
+
+[[jobs]]
+name = "evil"
+src = "Z:\\\\Src"
+dst = "../../escape"
+""",
+    )
+    with pytest.raises(ConfigError, match="escapes backup root"):
+        load_jobs_from_toml_for_restore(bad_dr_cfg, dr_root)
