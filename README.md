@@ -2,9 +2,9 @@
 
 ![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)
 ![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-none%20(stdlib)-brightgreen)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20OneDrive%20%26%20Google%20Drive-0078D4)
+![Platform](https://img.shields.io/badge/platform-Windows-0078D4)
 
-A simple, script-powered **backup and restore** tool driven by a single TOML config file. Built for **Windows + OneDrive / Google Drive auto-sync** with zero runtime dependencies, atomic `%TEMP%` staging, colorful live terminal progress, safe retention pruning, partial restores, and Task Scheduler automation.
+A simple, script-powered **backup and restore** tool driven by a single TOML config file. Built with zero runtime dependencies, atomic `%TEMP%` staging, colorful live terminal progress, safe retention pruning, partial restores, and Task Scheduler automation.
 
 ---
 
@@ -13,11 +13,11 @@ A simple, script-powered **backup and restore** tool driven by a single TOML con
 - **Zero runtime dependencies** — pure Python 3.13+ standard library (`tomllib`, `zipfile`, `hashlib`, `argparse`, `shutil`).
 - **Simple TOML mapping** — map single or multiple `src` files/folders to structured `dst` folders with `%ENV%` expansion and glob `ignore` rules (no `.gitignore` repo coupling).
 - **Three backup modes** — timestamped `.zip` archives (`zip`), plain folder snapshots (`copy`), or incremental synced folders (`mirror`).
-- **OneDrive-safe atomic writes** — builds `.zip` archives in `%TEMP%\backup_tool` (or custom `staging_dir`), copies cross-drive to `~$<name>.tmp`, and atomically replaces the final file with lock retries.
-- **Fast change detection** — skips unchanged jobs using `size + mtime` (or opt-in SHA-256 `hash`), and automatically re-backs up if the previous archive was deleted from OneDrive.
+- **Safe atomic writes** — builds `.zip` archives in `%TEMP%\backup_tool` (or custom `staging_dir`), copies cross-drive to `~$<name>.tmp`, and atomically replaces the final file with lock retries.
+- **Fast change detection** — skips unchanged jobs using `size + mtime` (or opt-in SHA-256 `hash`), and automatically re-backs up if the previous archive was deleted.
 - **Full & partial restore** — inspect snapshots (`--list`), browse files inside a zip (`--list-files`), restore everything or just matching files/folders (`--include` / `--exclude`), with CRC verification, zip-slip protection, and non-destructive defaults.
 - **Colorful, simple CLI** — scrolling per-folder/file status log pinned above a live bottom progress bar on interactive terminals, and clean timestamped plain-text logs when scheduled.
-- **Safety first** — write-access preflight (catches NTFS ACLs & Defender Controlled Folder Access), Windows junction skipping (without skipping OneDrive Files On-Demand placeholders), mirror safety markers, PID lockfile, strict unknown-key config validation, and retention that always keeps at least 1 snapshot.
+- **Safety first** — write-access preflight (catches NTFS ACLs & Defender Controlled Folder Access), Windows junction skipping, mirror safety markers, PID lockfile, strict unknown-key config validation, and retention that always keeps at least 1 snapshot.
 
 ---
 
@@ -26,7 +26,7 @@ A simple, script-powered **backup and restore** tool driven by a single TOML con
 ```text
 ========================================================================
 [1/2] documents (zip)
-C:\Users\You\Documents\Important -> C:\Users\You\OneDrive\Backups\personal\documents
+C:\Users\You\Documents\Important -> D:\Backups\personal\documents
 ========================================================================
   D  notes/ (folder)
   +  notes/todo.txt (1.2 KB)
@@ -39,7 +39,7 @@ C:\Users\You\Documents\Important -> C:\Users\You\OneDrive\Backups\personal\docum
 When stdout is redirected (e.g. Windows Task Scheduler -> `logs\backup.log`), ANSI colors and `\r` progress redraws automatically switch off for clean timestamped lines:
 
 ```text
-2026-12-24 20:00:01 [JOB] [1/2] documents (zip) | C:\Users\You\Documents\Important -> C:\Users\You\OneDrive\Backups\personal\documents
+2026-12-24 20:00:01 [JOB] [1/2] documents (zip) | C:\Users\You\Documents\Important -> D:\Backups\personal\documents
 2026-12-24 20:00:01 [DIR] D notes/ (folder)
 2026-12-24 20:00:01 [FILE] + notes/todo.txt (1.2 KB)
 2026-12-24 20:00:01 [OK] 'documents' -> ...\documents_2026-12-24_20-00-01.zip (2 files, 1.8 MB -> 612.4 KB, 66% saved, 48ms)
@@ -56,7 +56,7 @@ Requires **Python 3.13+** and [`uv`](https://docs.astral.sh/uv/) (or run directl
 git clone https://github.com/guillaumemilitello/backup-tool.git
 cd backup-tool
 
-# 2. Generate a starter backup.toml (point destination_root to OneDrive, Google Drive, or any folder)
+# 2. Generate a starter backup.toml
 uv run backup.py init
 
 # 3. Edit backup.toml with your folders, then preview without writing anything
@@ -118,8 +118,8 @@ See [backup.example.toml](backup.example.toml) for a ready-to-edit template. Unk
 
 ```toml
 [defaults]
-destination_root = "%OneDrive%\\Backups"
-# staging_dir = "D:\\.backup_staging"  # optional: defaults to %TEMP%\backup_tool
+destination_root = "D:\\Backups"
+staging_dir = "%TEMP%\\backup_tool"    # default temp staging directory
 mode = "zip"                           # "zip" | "copy" | "mirror"
 timestamp = true                       # append timestamp to zip filename or copy folder
 timestamp_format = "%Y-%m-%d_%H-%M-%S"
@@ -166,9 +166,9 @@ timestamp = false
 
 | Key | Scope | Default | Description |
 |---|---|---|---|
-| `destination_root` | `[defaults]` | *(required)* | Base destination folder (e.g. `%OneDrive%\\Backups` or `G:\\My Drive\\Backups`). |
+| `destination_root` | `[defaults]` | *(required)* | Base destination folder (e.g. `D:\\Backups` or any local/synced folder path). |
 | `staging_dir` | `[defaults]` / job | `%TEMP%\backup_tool` | Where `.zip.tmp` archives are built before finalizing into `dst`. |
-| `state_file` | `[defaults]` | `<config_dir>\.backup_state.json` | Local fingerprint state file (kept outside OneDrive). |
+| `state_file` | `[defaults]` | `<config_dir>\.backup_state.json` | Local fingerprint state file (kept next to `backup.toml`). |
 | `mode` | `[defaults]` / job | `"zip"` | `"zip"`, `"copy"`, or `"mirror"`. |
 | `timestamp` | `[defaults]` / job | `true` | Append timestamp to `.zip` filename or `copy` folder. |
 | `timestamp_format` | `[defaults]` / job | `"%Y-%m-%d_%H-%M-%S"` | Windows-safe `strftime` format (no colons). |
@@ -222,14 +222,14 @@ Register a user-level scheduled task (no Administrator privileges required):
 
 ---
 
-## Windows & OneDrive Safety
+## Windows Safety
 
-- **Atomic staging:** Archives are built in `%TEMP%\backup_tool` (or `staging_dir`). Same-drive moves use `os.replace`; cross-drive moves copy to `~$<name>.tmp` (ignored by OneDrive) and then atomically replace with lock retries.
+- **Atomic staging:** Archives are built in `%TEMP%\backup_tool` (or `staging_dir`). Same-drive moves use `os.replace`; cross-drive moves copy to `~$<name>.tmp` and then atomically replace with lock retries.
 - **Write-access preflight:** Creates and deletes a tiny probe file (`~$backup_write_test_*.tmp`) before compressing or restoring, reliably catching Windows NTFS ACLs and Defender Controlled Folder Access.
 - **Self-describing archives:** Stores compact JSON metadata inside `ZipFile.comment` (job name, `wrap_root`, source file/dir map) — zero clutter when unzipped manually, yet lets `restore --in-place` accurately restore deleted single files and multi-source jobs.
-- **Junctions vs. OneDrive placeholders:** Windows junction points (e.g. `My Music` inside `Documents`) are skipped safely without skipping OneDrive Files On-Demand cloud files.
+- **Safe junction skipping:** Windows junction points (e.g. `My Music` inside `Documents`) and symlinks are skipped safely by default.
 - **Mirror safety marker:** `mirror` mode refuses to touch non-empty folders missing a matching `.backup_tool_mirror` marker (unless `--force` is passed) and skips stale-file deletion if any source file was locked.
-- **Local state & lockfile:** `.backup_state.json` and `.backup_tool.lock` live next to `backup.toml` (outside OneDrive) with Win32 PID liveness checks and stale-lock recovery.
+- **Local state & lockfile:** `.backup_state.json` and `.backup_tool.lock` live next to `backup.toml` with Win32 PID liveness checks and stale-lock recovery.
 - **Zip-slip & CRC guards:** Restore runs `zipfile.testzip()` by default (`--no-verify` to skip) and rejects traversal (`..`), absolute paths, and drive-qualified archive entries.
 
 ---

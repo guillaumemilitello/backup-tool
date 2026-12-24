@@ -48,7 +48,7 @@ def test_cli_init(tmp_path: Path) -> None:
     assert main(["init", "-c", str(cfg)]) == EXIT_OK
     content = cfg.read_text(encoding="utf-8")
     assert "destination_root" in content
-    assert "G:\\\\My Drive\\\\Backups" in content
+    assert "staging_dir" in content
 
     # Already exists without --force
     assert main(["init", "-c", str(cfg)]) == EXIT_CONFIG_ERROR

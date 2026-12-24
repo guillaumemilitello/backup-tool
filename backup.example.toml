@@ -1,8 +1,6 @@
 [defaults]
-destination_root = "%OneDrive%\\Backups"
-# Or point directly to any local or synced folder, e.g. Google Drive on Windows:
-# destination_root = "G:\\My Drive\\Backups"
-# staging_dir = "D:\\.backup_staging"  # optional: defaults to %TEMP%\backup_tool
+destination_root = "%USERPROFILE%\\Backups"
+staging_dir = "%TEMP%\\backup_tool"    # optional override; defaults to system temp directory
 mode = "zip"                           # "zip" | "copy" | "mirror"
 timestamp = true                       # append timestamp to zip filename or copy folder
 timestamp_format = "%Y-%m-%d_%H-%M-%S"
@@ -24,7 +22,7 @@ ignore = [
 [[jobs]]
 name = "documents"
 src = "%USERPROFILE%\\Documents\\Important"
-dst = "personal/documents"             # -> %OneDrive%\Backups\personal\documents\documents_YYYY-MM-DD_HH-MM-SS.zip
+dst = "personal/documents"             # -> <destination_root>\personal\documents\documents_YYYY-MM-DD_HH-MM-SS.zip
 ignore = ["*.bak", "Cache/", "!keep.bak"]
 
 [[jobs]]
@@ -40,6 +38,6 @@ keep_last = 5
 [[jobs]]
 name = "notes-mirror"
 src = "D:\\Notes"
-dst = "notes/live"                     # -> %OneDrive%\Backups\notes\live\ (plain synced folder)
+dst = "notes/live"                     # -> <destination_root>\notes\live\ (plain mirrored folder)
 mode = "mirror"
 timestamp = false

@@ -10,7 +10,7 @@ from typing import Callable
 
 _CASE_INSENSITIVE = os.name == "nt"
 
-# NTFS reparse tags for symlinks and junctions (NOT OneDrive cloud placeholders)
+# NTFS reparse tags for symlinks and junctions
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
 _IO_REPARSE_TAG_SYMLINK = 0xA000000C
@@ -192,7 +192,7 @@ class PatternMatcher:
 
 
 def is_link_or_junction(path: Path | str) -> bool:
-    """Return True for symlinks and Windows junctions, without skipping OneDrive placeholders."""
+    """Return True for symlinks and Windows junctions."""
     p = str(path)
     try:
         if os.path.islink(p):
@@ -208,7 +208,7 @@ def is_link_or_junction(path: Path | str) -> bool:
                     return True
             except OSError:
                 return True
-        # Check reparse tag directly (safe on Python 3.11 and ignores OneDrive cloud tags)
+        # Check reparse tag directly for symlinks and mount points
         try:
             st = os.lstat(p)
             attrs = getattr(st, "st_file_attributes", 0)

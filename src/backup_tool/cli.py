@@ -64,7 +64,7 @@ def _build_parser() -> argparse.ArgumentParser:
     common_sub = _build_common_parser(with_defaults=False)
     parser = argparse.ArgumentParser(
         prog="backup-tool",
-        description="Simple TOML-driven backup & restore tool with OneDrive-safe atomic staging.",
+        description="Simple TOML-driven backup & restore tool with atomic temp staging.",
         parents=[common_root],
     )
     parser.add_argument("--version", action="version", version=f"backup-tool {__version__}")
@@ -158,10 +158,7 @@ def _cmd_init(config_path: Path, force: bool, console: Console) -> int:
 
     template = """[defaults]
 destination_root = "%USERPROFILE%\\\\Backups"
-# Examples for synced folders on Windows (set to your local sync folder path):
-# destination_root = "%OneDrive%\\\\Backups"
-# destination_root = "G:\\\\My Drive\\\\Backups"
-# staging_dir = "D:\\\\.backup_staging"  # optional: defaults to %TEMP%\\backup_tool
+staging_dir = "%TEMP%\\\\backup_tool"
 mode = "zip"                           # "zip" | "copy" | "mirror"
 timestamp = true
 timestamp_format = "%Y-%m-%d_%H-%M-%S"

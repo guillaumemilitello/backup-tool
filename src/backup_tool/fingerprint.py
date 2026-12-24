@@ -35,7 +35,7 @@ def compute_fingerprint(files: list[MatchedFile], mode: str = "mtime") -> str:
 
 
 class StateStore:
-    """Manages .backup_state.json atomically outside OneDrive."""
+    """Manages .backup_state.json atomically."""
 
     def __init__(self, path: Path) -> None:
         self.path = path

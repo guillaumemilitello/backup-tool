@@ -1,4 +1,4 @@
-"""Staged zip, copy, and mirror archivers with OneDrive-safe atomic finalize and write preflight."""
+"""Staged zip, copy, and mirror archivers with atomic finalize and write preflight."""
 
 from __future__ import annotations
 
@@ -114,13 +114,13 @@ def _replace_with_retry(src: Path, dst: Path, retries: int = 3) -> None:
 
 
 def finalize_staged_file(staged_tmp: Path, final_path: Path) -> None:
-    """Move a completed staged archive into OneDrive without exposing a partial final file."""
+    """Move a completed staged archive into its destination without exposing a partial final file."""
     final_path.parent.mkdir(parents=True, exist_ok=True)
     if _same_drive(staged_tmp, final_path):
         _replace_with_retry(staged_tmp, final_path)
         return
 
-    # Cross-drive: copy to ~$<name>.tmp (ignored by OneDrive), then atomically replace.
+    # Cross-drive: copy to ~$<name>.tmp, then atomically replace.
     dst_tmp = final_path.parent / f"~${final_path.name}.tmp"
     try:
         shutil.copyfile(staged_tmp, dst_tmp)

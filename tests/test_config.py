@@ -17,7 +17,7 @@ def _write_cfg(tmp_path: Path, text: str) -> Path:
 def test_load_basic_config_and_env_expansion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     src = tmp_path / "src_docs"
     src.mkdir()
-    dest = tmp_path / "OneDriveBackups"
+    dest = tmp_path / "Backups"
     dest.mkdir()
     monkeypatch.setenv("TEST_OD", str(dest))
     monkeypatch.setenv("TEST_SRC", str(src))
