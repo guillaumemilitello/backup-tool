@@ -153,3 +153,141 @@ def test_restore_crc_verification_catches_corruption(tmp_path: Path) -> None:
 
     with pytest.raises(RestoreError, match="CRC|Cannot open"):
         restore_job(job, RestoreOptions(to_dir=tmp_path / "out", verify=True), _quiet_console())
+
+
+def test_restore_edge_cases_and_dry_run(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("hello")
+    dst = tmp_path / "dst"
+    job = _make_job(tmp_path, [src], dst, mode="zip")
+
+    # No snapshots available
+    with pytest.raises(RestoreError, match="No snapshots"):
+        restore_job(job, RestoreOptions(to_dir=tmp_path / "out"), _quiet_console())
+
+    match = collect_files(job.sources, [])
+    create_zip_backup(job, match.files, match.source_metas, _quiet_console(), now=datetime(2026, 12, 24, 9, 0, 0))
+    create_zip_backup(job, match.files, match.source_metas, _quiet_console(), now=datetime(2026, 12, 24, 10, 0, 0))
+
+    # Select by index, substring, and missing selector
+    from backup_tool.restorer import select_snapshot
+
+    snaps = list_job_snapshots(job)
+    assert select_snapshot(snaps, "1").name.endswith("10-00-00.zip")
+    assert select_snapshot(snaps, "09-00-00").name.endswith("09-00-00.zip")
+    with pytest.raises(RestoreError):
+        select_snapshot(snaps, "99")
+    with pytest.raises(RestoreError):
+        select_snapshot(snaps, "no-such-snap")
+
+    # Dry-run restore writes nothing
+    out_dir = tmp_path / "dry_out"
+    res = restore_job(job, RestoreOptions(to_dir=out_dir, dry_run=True), _quiet_console())
+    assert res.restored == 1
+    assert not out_dir.exists()
+
+    # Copy-mode restore with --to
+    copy_dst = tmp_path / "copy_dst"
+    copy_job = _make_job(tmp_path, [src], copy_dst, mode="copy")
+    create_copy_backup(copy_job, match.files, _quiet_console())
+    copy_out = tmp_path / "copy_out"
+    res_c = restore_job(copy_job, RestoreOptions(to_dir=copy_out), _quiet_console())
+    assert res_c.restored == 1
+    assert (copy_out / "a.txt").read_text() == "hello"
+
+    # Both --to and --in-place rejected
+    with pytest.raises(RestoreError, match="not both"):
+        restore_job(copy_job, RestoreOptions(to_dir=copy_out, in_place=True), _quiet_console())
+
+    # Non-timestamped zip & mirror listing
+    plain_dst = tmp_path / "plain_dst"
+    plain_dst.mkdir()
+    plain_zip = plain_dst / "docs.zip"
+    with zipfile.ZipFile(plain_zip, "w") as zf:
+        zf.writestr("docs/hello.txt", "plain")
+    plain_job = _make_job(tmp_path, [src], plain_dst, mode="zip")
+    plain_job.timestamp = False
+    snaps_plain = list_job_snapshots(plain_job)
+    assert [s.name for s in snaps_plain] == ["docs.zip"]
+    assert [e.rel_posix for e in list_snapshot_files(plain_job, snaps_plain[0])] == ["hello.txt"]
+
+    mirror_dst = tmp_path / "mirror_dst"
+    mirror_dst.mkdir()
+    (mirror_dst / "item.txt").write_text("m")
+    mirror_job = _make_job(tmp_path, [src], mirror_dst, mode="mirror")
+    mirror_job.timestamp = False
+    snaps_mir = list_job_snapshots(mirror_job)
+    assert len(snaps_mir) == 1
+    assert snaps_mir[0].kind == "dir"
+    assert [e.rel_posix for e in list_snapshot_files(mirror_job, snaps_mir[0])] == ["item.txt"]
+
+    # Ambiguous selector and unsafe paths
+    from backup_tool.restorer import _validate_safe_rel_path, select_snapshot
+
+    with pytest.raises(RestoreError, match="ambiguous"):
+        select_snapshot(snaps, "docs_")
+    with pytest.raises(RestoreError, match="absolute"):
+        _validate_safe_rel_path("/etc/passwd")
+    with pytest.raises(RestoreError, match="drive-qualified"):
+        _validate_safe_rel_path("C:/Windows/win.ini")
+
+    # _resolve_in_place_target: single file, single dir, and unmapped multi-source
+    from backup_tool.matcher import SourceMeta
+    from backup_tool.restorer import _parse_zip_metadata, _resolve_in_place_target
+
+    f_target, f_root = _resolve_in_place_target("settings.json", [SourceMeta(path=str(tmp_path / "settings.json"), kind="file", prefix="")])
+    assert f_target == tmp_path / "settings.json"
+    assert f_root == tmp_path
+
+    d_target, d_root = _resolve_in_place_target("sub/a.txt", [SourceMeta(path=str(src), kind="dir", prefix="")])
+    assert d_target == src / "sub" / "a.txt"
+    assert d_root == src
+
+    with pytest.raises(RestoreError, match="Cannot map"):
+        _resolve_in_place_target(
+            "unknown/file.txt",
+            [
+                SourceMeta(path=str(tmp_path / "f1.txt"), kind="file", prefix="f1.txt"),
+                SourceMeta(path=str(src), kind="dir", prefix="src"),
+            ],
+        )
+
+    # Corrupt zip metadata comment is ignored cleanly
+    bad_meta_zip = tmp_path / "bad_meta.zip"
+    with zipfile.ZipFile(bad_meta_zip, "w") as zf:
+        zf.comment = b"{not json"
+        zf.writestr("docs/x.txt", "x")
+    with zipfile.ZipFile(bad_meta_zip, "r") as zf:
+        assert _parse_zip_metadata(zf) == {}
+
+    # Timestamped zip mode also picks up plain <job>.zip
+    ts_dst = tmp_path / "ts_dst"
+    ts_dst.mkdir()
+    with zipfile.ZipFile(ts_dst / "docs.zip", "w") as zf:
+        zf.writestr("docs/a.txt", "a")
+    ts_job = _make_job(tmp_path, [src], ts_dst, mode="zip")
+    ts_job.timestamp = True
+    assert [s.name for s in list_job_snapshots(ts_job)] == ["docs.zip"]
+
+    # Non-existent zip dir returns empty snapshots
+    assert list_job_snapshots(_make_job(tmp_path, [src], tmp_path / "no_such_dir")) == []
+
+    # Exact snapshot selector & missing plain zip & empty mirror dir
+    assert select_snapshot(snaps, snaps[0].name) == snaps[0]
+    empty_plain = tmp_path / "empty_plain"
+    empty_plain.mkdir()
+    ep_job = _make_job(tmp_path, [src], empty_plain, mode="zip")
+    ep_job.timestamp = False
+    assert list_job_snapshots(ep_job) == []
+    em_job = _make_job(tmp_path, [src], empty_plain, mode="mirror")
+    em_job.timestamp = False
+    assert list_job_snapshots(em_job) == []
+
+    # Non-fatal OSError during copy restore increments failed count
+    from unittest.mock import patch
+
+    copy_out2 = tmp_path / "copy_out2"
+    with patch("backup_tool.restorer.shutil.copy2", side_effect=OSError("io err")):
+        res_fail = restore_job(copy_job, RestoreOptions(to_dir=copy_out2), _quiet_console())
+    assert res_fail.failed == 1

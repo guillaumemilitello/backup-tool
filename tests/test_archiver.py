@@ -185,3 +185,155 @@ def test_zip_locked_file_warn_vs_fail(tmp_path: Path, monkeypatch: pytest.Monkey
     job_fail = _make_job(tmp_path, src, dst, mode="zip", on_locked="fail")
     with pytest.raises(PermissionError):
         create_zip_backup(job_fail, match.files, match.source_metas, _quiet_console())
+
+
+def test_archiver_cross_drive_finalize_and_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backup_tool import archiver
+
+    staged = tmp_path / "stage.zip.tmp"
+    staged.write_bytes(b"payload")
+    final = tmp_path / "out" / "final.zip"
+
+    # Cross-drive path copies to ~$*.tmp then replaces
+    monkeypatch.setattr(archiver, "_same_drive", lambda a, b: False)
+    archiver.finalize_staged_file(staged, final)
+    assert final.read_bytes() == b"payload"
+    assert not staged.exists()
+
+    # Cross-drive failure cleans up temporary files
+    staged2 = tmp_path / "stage2.zip.tmp"
+    staged2.write_bytes(b"x")
+    with monkeypatch.context() as m:
+        m.setattr(archiver, "_replace_with_retry", lambda s, d: (_ for _ in ()).throw(PermissionError("locked")))
+        with pytest.raises(PermissionError):
+            archiver.finalize_staged_file(staged2, tmp_path / "out" / "final2.zip")
+    assert not staged2.exists()
+
+    # Retry succeeds on second attempt
+    calls = {"n": 0}
+    orig_replace = archiver.os.replace
+
+    def flaky_replace(src_p, dst_p):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError("busy")
+        return orig_replace(src_p, dst_p)
+
+    monkeypatch.setattr(archiver.os, "replace", flaky_replace)
+    monkeypatch.setattr(archiver.time, "sleep", lambda _: None)
+    s3 = tmp_path / "s3.tmp"
+    s3.write_bytes(b"ok")
+    f3 = tmp_path / "f3.zip"
+    archiver._replace_with_retry(s3, f3, retries=3)
+    assert f3.read_bytes() == b"ok"
+
+
+def test_archiver_copy_and_mirror_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backup_tool import archiver
+
+    src = tmp_path / "src"
+    (src / "sub").mkdir(parents=True)
+    good = src / "good.txt"
+    locked = src / "sub" / "locked.txt"
+    good.write_text("ok")
+    locked.write_text("busy")
+
+    # Copy without timestamp + locked warn
+    orig_copy2 = archiver.shutil.copy2
+
+    def block_locked(s, d, *args, **kwargs):
+        if Path(s) == locked:
+            raise PermissionError(13, "Sharing violation", str(s))
+        return orig_copy2(s, d, *args, **kwargs)
+
+    monkeypatch.setattr(archiver.shutil, "copy2", block_locked)
+    copy_dst = tmp_path / "copy_dst"
+    job_copy = _make_job(tmp_path, src, copy_dst, mode="copy", timestamp=False, on_locked="warn")
+    match = collect_files(job_copy.sources, [])
+    res_copy = create_copy_backup(job_copy, match.files, _quiet_console())
+    assert res_copy.partial is True
+    assert res_copy.locked_files == ["sub/locked.txt"]
+    assert res_copy.artifact_path == copy_dst
+
+    # Mirror with locked file skips stale cleanup
+    mirror_dst = tmp_path / "mirror_dst"
+    mirror_dst.mkdir()
+    stale = mirror_dst / "stale.txt"
+    stale.write_text("keep during partial")
+    job_mirror = _make_job(tmp_path, src, mirror_dst, mode="mirror", timestamp=False, on_locked="warn")
+    res_mirror = create_mirror_backup(job_mirror, match.files, _quiet_console(), force=True)
+    assert res_mirror.partial is True
+    assert stale.exists()
+
+    # Corrupt mirror marker fails without force
+    (mirror_dst / MIRROR_MARKER_NAME).write_text("{bad json")
+    with pytest.raises(MirrorSafetyError):
+        create_mirror_backup(job_mirror, match.files, _quiet_console(), force=False)
+
+    # Zip comment overflow fallback + DOS timestamp clamping
+    long_job = _make_job(tmp_path, src, tmp_path / "dst2", mode="zip")
+    from backup_tool.matcher import SourceMeta
+
+    huge_metas = [SourceMeta(kind="file", prefix=f"f{i}", path="x" * 1000) for i in range(80)]
+    comment = archiver._build_zip_comment(long_job, huge_metas, "2026-01-01T00:00:00")
+    assert b"sources" not in comment
+
+    # Mirror empty dir removal
+    empty_sub = mirror_dst / "empty_dir"
+    empty_sub.mkdir()
+    archiver._remove_empty_dirs(mirror_dst, mirror_dst)
+    assert not empty_sub.exists()
+
+    # _is_locked_error winerror handling
+    win_err = OSError("sharing violation")
+    win_err.winerror = 32  # type: ignore[attr-defined]
+    assert archiver._is_locked_error(win_err) is True
+    assert archiver._is_locked_error(OSError("other")) is False
+
+    # _make_zip_info clamps out-of-range DOS years
+    import os
+    from backup_tool.matcher import MatchedFile
+
+    old_f = tmp_path / "old.txt"
+    old_f.write_text("old")
+    os.utime(old_f, (0, 0))  # 1970
+    info_old = archiver._make_zip_info(
+        MatchedFile(abs_path=old_f, rel_posix="old.txt", size=3, mtime_ns=0),
+        "old.txt",
+    )
+    assert info_old.date_time[0] == 1980
+
+    # unique_snapshot_path skips multiple collisions
+    col_dir = tmp_path / "col"
+    col_dir.mkdir()
+    (col_dir / "snap.zip").write_bytes(b"0")
+    (col_dir / "snap_1.zip").write_bytes(b"1")
+    assert archiver.unique_snapshot_path(col_dir, "snap", ".zip").name == "snap_2.zip"
+
+    # check_dst_writable raises for non-existent drive/root
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "exists", lambda self: False)
+        with pytest.raises(DestinationNotWritableError):
+            archiver.check_dst_writable(tmp_path / "missing")
+
+    # _replace_with_retry exhausts retries and raises last PermissionError
+    monkeypatch.setattr(archiver.time, "sleep", lambda _: None)
+    with monkeypatch.context() as mp:
+        mp.setattr(archiver.os, "replace", lambda s, d: (_ for _ in ()).throw(PermissionError("locked")))
+        with pytest.raises(PermissionError, match="locked"):
+            archiver._replace_with_retry(col_dir / "snap.zip", col_dir / "snap_1.zip", retries=2)
+
+    # Low free disk space warning in zip mode
+    monkeypatch.setattr(archiver.shutil, "disk_usage", lambda p: type("U", (), {"free": 0})())
+    job_low = _make_job(tmp_path, src, tmp_path / "dst_low", mode="zip")
+    match_low = collect_files(job_low.sources, [])
+    create_zip_backup(job_low, match_low.files, match_low.source_metas, _quiet_console())
+
+    # Copy & mirror on_locked='fail' propagate PermissionError
+    job_cf = _make_job(tmp_path, src, tmp_path / "dst_cf", mode="copy", on_locked="fail")
+    monkeypatch.setattr(archiver.shutil, "copy2", lambda s, d: (_ for _ in ()).throw(PermissionError("locked")))
+    with pytest.raises(PermissionError):
+        create_copy_backup(job_cf, match_low.files, _quiet_console())
+    job_mf = _make_job(tmp_path, src, tmp_path / "dst_mf", mode="mirror", on_locked="fail")
+    with pytest.raises(PermissionError):
+        create_mirror_backup(job_mf, match_low.files, _quiet_console())

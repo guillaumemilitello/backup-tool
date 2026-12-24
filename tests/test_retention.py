@@ -83,3 +83,36 @@ def test_max_age_always_keeps_at_least_one_snapshot(tmp_path: Path) -> None:
     deleted2 = apply_retention(job, now=datetime(2026, 12, 24, 0, 0, 0))
     assert [d.name for d in deleted2] == [older.name]
     assert old_only.exists()
+
+
+def test_retention_copy_dirs_and_no_op_cases(tmp_path: Path) -> None:
+    dst = tmp_path / "dst"
+    dst.mkdir()
+    d1 = dst / "docs_2026-12-20_10-00-00"
+    d2 = dst / "docs_2026-12-21_10-00-00"
+    d1.mkdir()
+    d2.mkdir()
+    (d1 / "a.txt").write_text("old")
+    (d2 / "b.txt").write_text("new")
+    # File with matching name should be ignored in copy mode
+    (dst / "docs_2026-12-19_10-00-00").write_text("not a dir")
+
+    job = _job(tmp_path, dst, mode="copy", keep_last=1, max_age_days=0)
+    deleted = apply_retention(job, dry_run=False)
+    assert [d.name for d in deleted] == [d1.name]
+    assert not d1.exists()
+    assert d2.exists()
+
+    # Mirror mode and disabled limits return empty
+    mirror_job = _job(tmp_path, dst, mode="mirror", keep_last=1, max_age_days=1)
+    assert apply_retention(mirror_job) == []
+    unlimited_job = _job(tmp_path, dst, mode="zip", keep_last=0, max_age_days=0)
+    assert apply_retention(unlimited_job) == []
+
+    # Invalid date in snapshot name is skipped cleanly, and zip-mode ignores dirs
+    bad_ts = dst / "docs_2026-99-99_00-00-00.zip"
+    bad_ts.write_bytes(b"bad")
+    dir_in_zip = dst / "docs_2026-12-22_10-00-00.zip"
+    dir_in_zip.mkdir()
+    zip_job = _job(tmp_path, dst, mode="zip", keep_last=1, max_age_days=0)
+    assert discover_timestamped_snapshots(zip_job) == []

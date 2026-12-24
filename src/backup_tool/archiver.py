@@ -156,12 +156,19 @@ def _build_zip_comment(job: JobConfig, source_metas: list[SourceMeta], created_a
 
 
 def _make_zip_info(mf: MatchedFile, arcname: str) -> zipfile.ZipInfo:
-    info = zipfile.ZipInfo.from_file(mf.abs_path, arcname=arcname)
-    # DOS timestamps inside ZIP only support years 1980..2107
-    if info.date_time[0] < 1980:
-        info.date_time = (1980, 1, 1, 0, 0, 0)
-    elif info.date_time[0] > 2107:
-        info.date_time = (2107, 12, 31, 23, 59, 58)
+    try:
+        info = zipfile.ZipInfo.from_file(mf.abs_path, arcname=arcname)
+    except ValueError:
+        mtime = time.localtime(mf.abs_path.stat().st_mtime)
+        year = max(1980, min(2107, mtime.tm_year))
+        date_time = (
+            (1980, 1, 1, 0, 0, 0)
+            if mtime.tm_year < 1980
+            else (2107, 12, 31, 23, 59, 58)
+            if mtime.tm_year > 2107
+            else (year, mtime.tm_mon, mtime.tm_mday, mtime.tm_hour, mtime.tm_min, mtime.tm_sec)
+        )
+        info = zipfile.ZipInfo(arcname, date_time=date_time)
     info.compress_type = zipfile.ZIP_DEFLATED
     return info
 

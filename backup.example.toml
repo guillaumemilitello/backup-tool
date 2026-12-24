@@ -1,5 +1,7 @@
 [defaults]
 destination_root = "%OneDrive%\\Backups"
+# Or point directly to any local or synced folder, e.g. Google Drive on Windows:
+# destination_root = "G:\\My Drive\\Backups"
 # staging_dir = "D:\\.backup_staging"  # optional: defaults to %TEMP%\backup_tool
 mode = "zip"                           # "zip" | "copy" | "mirror"
 timestamp = true                       # append timestamp to zip filename or copy folder

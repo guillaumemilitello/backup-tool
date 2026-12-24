@@ -244,3 +244,275 @@ dst = "a"
     )
     with pytest.raises(ConfigError, match="dot or space"):
         load_config(trailing_dot)
+
+
+def test_config_validation_edges(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    od = tmp_path / "od"
+    od.mkdir()
+
+    # Invalid TOML, missing destination_root, missing jobs, custom state_file & staging_dir
+    bad_toml = _write_cfg(tmp_path, "[defaults\nbroken")
+    with pytest.raises(ConfigError, match="Invalid TOML"):
+        load_config(bad_toml)
+
+    no_dest = _write_cfg(tmp_path, "[defaults]\nmode = 'zip'\n")
+    with pytest.raises(ConfigError, match="destination_root is required"):
+        load_config(no_dest)
+
+    no_jobs = _write_cfg(tmp_path, f"[defaults]\ndestination_root = {str(od)!r}\n")
+    with pytest.raises(ConfigError, match="At least one"):
+        load_config(no_jobs)
+
+    custom_state = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+staging_dir = {str(tmp_path / 'stg')!r}
+state_file = "custom_state.json"
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+staging_dir = {str(tmp_path / 'jstg')!r}
+""",
+    )
+    c_loaded = load_config(custom_state)
+    assert c_loaded.state_file == (tmp_path / "custom_state.json").resolve()
+    assert c_loaded.jobs[0].staging_dir == (tmp_path / "jstg").resolve()
+
+    # Invalid types / ranges
+    bad_int = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+compression_level = 99
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="compression_level"):
+        load_config(bad_int)
+
+    bad_bool = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+timestamp = "yes"
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="boolean"):
+        load_config(bad_bool)
+
+    bad_fmt = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+timestamp_format = "%Y:%m"
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="not allowed"):
+        load_config(bad_fmt)
+
+    bad_name = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+
+[[jobs]]
+name = "a/b"
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="not allowed"):
+        load_config(bad_name)
+
+    bad_ignore = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+ignore = [123]
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="list of strings"):
+        load_config(bad_ignore)
+
+    # Non-existent config, non-table [defaults], non-table job, bad src, empty dst
+    with pytest.raises(ConfigError, match="not found"):
+        load_config(tmp_path / "nope.toml")
+
+    bad_src = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+
+[[jobs]]
+name = "j1"
+src = 123
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="non-empty string or list"):
+        load_config(bad_src)
+
+    empty_dst = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "   "
+""",
+    )
+    with pytest.raises(ConfigError, match="non-empty string"):
+        load_config(empty_dst)
+
+    non_int = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+keep_last = true
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="integer"):
+        load_config(non_int)
+
+    neg_int = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+keep_last = -1
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match=">= 0"):
+        load_config(neg_int)
+
+    # Non-table [defaults], non-table job, relative path normalization, mirror src inside dst
+    bad_defaults = _write_cfg(tmp_path, 'defaults = "nope"\n')
+    with pytest.raises(ConfigError, match="table"):
+        load_config(bad_defaults)
+
+    bad_job_entry = _write_cfg(tmp_path, f'jobs = ["bad"]\n[defaults]\ndestination_root = {str(od)!r}\n')
+    with pytest.raises(ConfigError, match="table"):
+        load_config(bad_job_entry)
+
+    mirror_rev = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+
+[[jobs]]
+name = "rev"
+src = {str(od / 'sub')!r}
+dst = {str(od)!r}
+mode = "mirror"
+""",
+    )
+    with pytest.raises(ConfigError, match="destination_root"):
+        load_config(mirror_rev)
+
+    bad_fmt_empty = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+timestamp_format = ""
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="non-empty string"):
+        load_config(bad_fmt_empty)
+
+    bad_name_empty = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+
+[[jobs]]
+name = ""
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="non-empty string"):
+        load_config(bad_name_empty)
+
+    # Multi-source empty basename / bad state_file_override / unknown choice
+    cfg_override = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+
+[[jobs]]
+name = "j1"
+src = {str(src)!r}
+dst = "j1"
+""",
+    )
+    loaded_ov = load_config(cfg_override, state_file_override=tmp_path / "override_state.json")
+    assert loaded_ov.state_file == (tmp_path / "override_state.json").resolve()
+
+    bad_src_item = _write_cfg(
+        tmp_path,
+        f"""
+[defaults]
+destination_root = {str(od)!r}
+
+[[jobs]]
+name = "j1"
+src = [""]
+dst = "j1"
+""",
+    )
+    with pytest.raises(ConfigError, match="non-empty string"):
+        load_config(bad_src_item)

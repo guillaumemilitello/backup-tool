@@ -8,3 +8,6 @@ backup.toml
 logs/
 dist/
 *.egg-info/
+.coverage
+htmlcov/
+coverage.xml

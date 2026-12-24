@@ -156,15 +156,11 @@ def _cmd_init(config_path: Path, force: bool, console: Console) -> int:
         )
         return EXIT_CONFIG_ERROR
 
-    onedrive = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer") or os.environ.get("OneDriveCommercial")
-    if onedrive:
-        dest_root = "%OneDrive%\\\\Backups"
-    else:
-        dest_root = "%USERPROFILE%\\\\Backups"
-        console.warn("OneDrive environment variable not detected; defaulting destination_root to '%USERPROFILE%\\Backups'.")
-
-    template = f"""[defaults]
-destination_root = "{dest_root}"
+    template = """[defaults]
+destination_root = "%USERPROFILE%\\\\Backups"
+# Examples for synced folders on Windows (set to your local sync folder path):
+# destination_root = "%OneDrive%\\\\Backups"
+# destination_root = "G:\\\\My Drive\\\\Backups"
 # staging_dir = "D:\\\\.backup_staging"  # optional: defaults to %TEMP%\\backup_tool
 mode = "zip"                           # "zip" | "copy" | "mirror"
 timestamp = true

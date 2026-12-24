@@ -2,9 +2,9 @@
 
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-none%20(stdlib)-brightgreen)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20OneDrive--safe-0078D4)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20OneDrive%20%26%20Google%20Drive-0078D4)
 
-A simple, script-powered **backup and restore** tool driven by a single TOML config file. Built for **Windows + OneDrive auto-sync** with zero runtime dependencies, atomic `%TEMP%` staging, colorful live terminal progress, safe retention pruning, partial restores, and Task Scheduler automation.
+A simple, script-powered **backup and restore** tool driven by a single TOML config file. Built for **Windows + OneDrive / Google Drive auto-sync** with zero runtime dependencies, atomic `%TEMP%` staging, colorful live terminal progress, safe retention pruning, partial restores, and Task Scheduler automation.
 
 ---
 
@@ -56,7 +56,7 @@ Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/) (or run directl
 git clone https://github.com/guillaumemilitello/backup-tool.git
 cd backup-tool
 
-# 2. Generate a starter backup.toml (auto-detects %OneDrive%)
+# 2. Generate a starter backup.toml (point destination_root to OneDrive, Google Drive, or any folder)
 uv run backup.py init
 
 # 3. Edit backup.toml with your folders, then preview without writing anything
@@ -166,7 +166,7 @@ timestamp = false
 
 | Key | Scope | Default | Description |
 |---|---|---|---|
-| `destination_root` | `[defaults]` | *(required)* | Base destination folder (e.g. `%OneDrive%\\Backups`). |
+| `destination_root` | `[defaults]` | *(required)* | Base destination folder (e.g. `%OneDrive%\\Backups` or `G:\\My Drive\\Backups`). |
 | `staging_dir` | `[defaults]` / job | `%TEMP%\backup_tool` | Where `.zip.tmp` archives are built before finalizing into `dst`. |
 | `state_file` | `[defaults]` | `<config_dir>\.backup_state.json` | Local fingerprint state file (kept outside OneDrive). |
 | `mode` | `[defaults]` / job | `"zip"` | `"zip"`, `"copy"`, or `"mirror"`. |

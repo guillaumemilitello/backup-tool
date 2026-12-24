@@ -179,3 +179,85 @@ def test_cli_flags_before_subcommand_are_preserved(tmp_path: Path) -> None:
     out_dir = tmp_path / "out"
     assert main(["-c", str(cfg_path), "-q", "restore", "docs", "--to", str(out_dir)]) == EXIT_OK
     assert (out_dir / "doc.txt").read_text() == "hello"
+
+
+def test_runner_empty_missing_src_and_modes(tmp_path: Path) -> None:
+    from backup_tool import EXIT_FAILED
+
+    src = tmp_path / "empty_src"
+    src.mkdir()
+    dst = tmp_path / "dst"
+    dst.mkdir()
+
+    # Empty source -> EMPTY (EXIT_OK)
+    cfg_empty = _write_cfg(tmp_path, src, dst)
+    r_empty, code_empty = run_backups(load_config(cfg_empty), Console(stream=io.StringIO(), force_tty=False))
+    assert code_empty == EXIT_OK
+    assert r_empty[0].status == "EMPTY"
+
+    # Missing source -> FAILED (EXIT_FAILED)
+    cfg_missing = _write_cfg(tmp_path, tmp_path / "does_not_exist", dst)
+    r_miss, code_miss = run_backups(load_config(cfg_missing), Console(stream=io.StringIO(), force_tty=False))
+    assert code_miss == EXIT_FAILED
+    assert r_miss[0].status == "FAILED"
+
+    # Copy & mirror modes + disabled jobs
+    src2 = tmp_path / "src2"
+    src2.mkdir()
+    (src2 / "f.txt").write_text("hi")
+    cfg_copy = _write_cfg(tmp_path, src2, dst, extra_defaults='mode = "copy"')
+    r_copy, code_copy = run_backups(load_config(cfg_copy), Console(stream=io.StringIO(), force_tty=False))
+    assert code_copy == EXIT_OK
+    assert r_copy[0].status == "BACKED UP"
+
+    cfg_mirror = _write_cfg(tmp_path, src2, dst, extra_defaults='mode = "mirror"\ntimestamp = false')
+    r_mir, code_mir = run_backups(load_config(cfg_mirror), Console(stream=io.StringIO(), force_tty=False), force=True)
+    assert code_mir == EXIT_OK
+    assert r_mir[0].status == "BACKED UP"
+
+    # Disabled job -> no enabled jobs warning
+    cfg_dis = tmp_path / "disabled.toml"
+    cfg_dis.write_text(
+        f"""
+[defaults]
+destination_root = {str(dst)!r}
+
+[[jobs]]
+name = "off"
+src = {str(src2)!r}
+dst = "off"
+enabled = false
+""",
+        encoding="utf-8",
+    )
+    r_dis, code_dis = run_backups(load_config(cfg_dis), Console(stream=io.StringIO(), force_tty=False))
+    assert code_dis == EXIT_OK
+    assert r_dis == []
+
+    # Destination not writable -> FAILED
+    from unittest.mock import patch
+    from backup_tool.archiver import DestinationNotWritableError
+
+    cfg_ro = _write_cfg(tmp_path, src2, dst)
+    with patch("backup_tool.runner.check_dst_writable", side_effect=DestinationNotWritableError("denied")):
+        r_ro, code_ro = run_backups(load_config(cfg_ro), Console(stream=io.StringIO(), force_tty=False), force=True)
+    assert code_ro == EXIT_FAILED
+    assert r_ro[0].status == "FAILED"
+
+    # MirrorSafetyError during backup -> FAILED
+    from backup_tool.archiver import MirrorSafetyError
+
+    with patch("backup_tool.runner.create_zip_backup", side_effect=MirrorSafetyError("unsafe")):
+        r_ms, code_ms = run_backups(load_config(cfg_ro), Console(stream=io.StringIO(), force_tty=False), force=True)
+    assert code_ms == EXIT_FAILED
+    assert r_ms[0].status == "FAILED"
+
+    # Dry-run with ignored files and retention pruning
+    (src2 / "junk.tmp").write_text("tmp")
+    cfg_dry = _write_cfg(tmp_path, src2, dst, extra_defaults='ignore = ["*.tmp"]\nkeep_last = 1')
+    (dst / "docs").mkdir(exist_ok=True)
+    (dst / "docs" / "docs_2025-01-01_00-00-00.zip").write_bytes(b"old")
+    (dst / "docs" / "docs_2025-01-02_00-00-00.zip").write_bytes(b"newer")
+    r_dry, code_dry = run_backups(load_config(cfg_dry), Console(stream=io.StringIO(), force_tty=False, verbose=True), dry_run=True, force=True)
+    assert code_dry == EXIT_OK
+    assert r_dry[0].status == "DRY-RUN"
