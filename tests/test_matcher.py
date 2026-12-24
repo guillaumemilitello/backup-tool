@@ -191,7 +191,11 @@ def test_collect_files_missing_source_and_advanced_globs(tmp_path: Path) -> None
 
     # stat OSError handling on single file and inside walked directory
     stat_msgs: list[str] = []
-    with patch.object(matcher.os, "stat", side_effect=OSError("perm denied")):
+    with (
+        patch.object(Path, "exists", return_value=True),
+        patch.object(Path, "is_file", return_value=True),
+        patch.object(matcher.os, "stat", side_effect=OSError("perm denied")),
+    ):
         res_sf = collect_files([ign_file], [], on_walk_error=stat_msgs.append)
     assert res_sf.files == []
     assert any("Cannot stat" in m for m in stat_msgs)
@@ -214,12 +218,32 @@ def test_collect_files_missing_source_and_advanced_globs(tmp_path: Path) -> None
     res_ms = collect_files([d1, d2], ["d1/cache/", "cache/"])
     assert [f.rel_posix for f in res_ms.files] == ["d1/keep.txt", "d2/y.txt"]
 
-    # Directory stat OSError during walk
+    # Directory file stat OSError during walk (only fail on y.txt so Path.exists/is_file succeed on 3.13)
     err_msgs: list[str] = []
-    with patch.object(matcher.os, "stat", side_effect=OSError("no access")):
+    orig_stat = matcher.os.stat
+
+    def fail_on_y(p, *args, **kwargs):
+        if Path(p).name == "y.txt":
+            raise OSError("no access")
+        return orig_stat(p, *args, **kwargs)
+
+    with patch.object(matcher.os, "stat", side_effect=fail_on_y):
         res_err = collect_files([d2], [], on_walk_error=err_msgs.append)
     assert res_err.files == []
     assert any("Cannot stat" in m for m in err_msgs)
+
+    # os.walk onerror callback
+    walk_err_msgs: list[str] = []
+
+    def fake_walk(top, topdown=True, onerror=None, followlinks=False):
+        if onerror is not None:
+            onerror(OSError(13, "denied", str(top / "secret")))
+        return []
+
+    with patch.object(matcher.os, "walk", side_effect=fake_walk):
+        res_we = collect_files([d2], [], on_walk_error=walk_err_msgs.append)
+    assert any("Cannot access" in m for m in walk_err_msgs)
+    assert res_we.skipped_errors
 
 
 def test_filter_restore_paths_edge_cases() -> None:

@@ -46,6 +46,14 @@ def test_run_lock_conflict_and_stale_recovery(tmp_path: Path) -> None:
         assert lock_path.is_file()
     assert not lock_path.exists()
 
+    # Unremovable stale lockfile raises BackupLockedError
+    lock_path.write_text("{corrupt", encoding="utf-8")
+    with patch.object(Path, "unlink", side_effect=OSError("denied")):
+        with pytest.raises(BackupLockedError, match="Could not remove stale lockfile"):
+            with RunLock(lock_path):
+                pass
+    lock_path.unlink(missing_ok=True)
+
 
 def test_run_lock_double_release(tmp_path: Path) -> None:
     lock = RunLock(tmp_path / ".lock")
