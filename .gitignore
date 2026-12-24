@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+backup.toml
+.backup_state.json
+.backup_tool.lock
+logs/
+dist/
+*.egg-info/

@@ -1,0 +1,43 @@
+[defaults]
+destination_root = "%OneDrive%\\Backups"
+# staging_dir = "D:\\.backup_staging"  # optional: defaults to %TEMP%\backup_tool
+mode = "zip"                           # "zip" | "copy" | "mirror"
+timestamp = true                       # append timestamp to zip filename or copy folder
+timestamp_format = "%Y-%m-%d_%H-%M-%S"
+compression_level = 6                  # 0 (store) .. 9 (max) for zip mode
+wrap_root = true                       # wrap zipped files inside <job.name>/ so unzipping stays tidy
+keep_last = 10                         # retain at most N timestamped snapshots (0 = unlimited)
+max_age_days = 30                      # prune snapshots older than N days (0 = unlimited)
+skip_if_unchanged = true               # skip backup if matched files didn't change
+change_detection = "mtime"             # "mtime" (fast: size+mtime) | "hash" (SHA-256 content)
+on_locked = "warn"                     # "warn" (skip locked file, mark PARTIAL) | "fail" (abort job)
+ignore = [
+    "*.tmp",
+    "*.log",
+    "~$*",                             # Office temporary lock files
+    "Thumbs.db",
+    "desktop.ini",
+]
+
+[[jobs]]
+name = "documents"
+src = "%USERPROFILE%\\Documents\\Important"
+dst = "personal/documents"             # -> %OneDrive%\Backups\personal\documents\documents_YYYY-MM-DD_HH-MM-SS.zip
+ignore = ["*.bak", "Cache/", "!keep.bak"]
+
+[[jobs]]
+name = "app-configs"
+src = [                                # multiple sources (files and/or folders) in one archive
+    "%USERPROFILE%\\AppData\\Roaming\\MyApp\\settings.json",
+    "%USERPROFILE%\\AppData\\Roaming\\MyApp\\profiles",
+]
+dst = "app-configs"
+mode = "zip"
+keep_last = 5
+
+[[jobs]]
+name = "notes-mirror"
+src = "D:\\Notes"
+dst = "notes/live"                     # -> %OneDrive%\Backups\notes\live\ (plain synced folder)
+mode = "mirror"
+timestamp = false
