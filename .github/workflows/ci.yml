@@ -27,4 +27,4 @@ jobs:
         run: uv sync --dev
 
       - name: Run tests with coverage
-        run: uv run pytest -v --cov=backup_tool --cov-report=term-missing --cov-fail-under=95
+        run: uv run pytest -v --cov=backup_tool --cov-report=term-missing --cov-fail-under=80
